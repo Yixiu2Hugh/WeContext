@@ -13,6 +13,7 @@ public struct SessionSummary: Identifiable, Hashable, Codable, Sendable {
     public let version: Int
     public let project: String?
     public let status: String
+    public internal(set) var cacheRevision: String?
 }
 
 /// What the reader knows about one optional archive file (attachments/ or files/).
@@ -340,6 +341,21 @@ public struct ArchiveReader {
         }.sorted { $0.name < $1.name }
     }
 
+    private func deviceListComplete(_ records: [DeviceRecord]) -> Bool {
+        guard let names = try? files.contentsOfDirectory(atPath: checked(layout.devicesDirectory, under: layout.root).path)
+        else { return false }
+        let expected = Set(records.map { $0.id + ".json" })
+        return Set(names.filter { $0.hasSuffix(".json") || $0.hasSuffix(".json.icloud") }) == expected
+    }
+
+    /// A new, empty library may not have a devices folder yet. This exception
+    /// is for the source picker only, never for cache deletion decisions.
+    public func deviceListing() -> (records: [DeviceRecord], complete: Bool) {
+        let records = devices()
+        let complete = deviceListComplete(records) || (records.isEmpty && confirmedMissing(layout.devicesDirectory))
+        return (records, complete)
+    }
+
     func manifest(_ folder: URL, version: Int, digest: String?) throws -> (URL, Manifest) {
         let directory = folder.appendingPathComponent(String(format: "versions/%08d", version))
         let data = try read(directory.appendingPathComponent("manifest.json"))
@@ -357,20 +373,46 @@ public struct ArchiveReader {
         let modified: Date
     }
 
-    func candidates() -> [Candidate] {
+    // fileExists also returns false for access failures. Only a complete
+    // listing of a local parent without a logical entry can prove absence.
+    func confirmedMissing(_ url: URL, enumerated: Bool = false) -> Bool {
+        guard let safe = try? checked(url, under: layout.root) else { return false }
+        let parent = safe.deletingLastPathComponent(), name = safe.lastPathComponent
+        var info = stat()
+        guard lstat(parent.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+              info.st_flags & UInt32(SF_DATALESS) == 0,
+              lstat(safe.path, &info) != 0, errno == ENOENT,
+              lstat(parent.appendingPathComponent("." + name + ".icloud").path, &info) != 0, errno == ENOENT else { return false }
+        if enumerated { return true }
+        guard let entries = try? files.contentsOfDirectory(atPath: parent.path) else { return false }
+        return !entries.contains(name) && !entries.contains("." + name + ".icloud")
+    }
+
+    func candidates() -> [Candidate] { inventory().rows }
+
+    func inventory() -> (rows: [Candidate], parents: Set<String>, complete: Bool) {
+        var parents = Set<String>()
         var list = [Candidate]()
-        for device in devices() {
+        let records = devices()
+        var complete = deviceListComplete(records)
+        for device in records {
             for agent in AgentKind.allCases {
                 let parent = layout.agentDirectory(deviceID: device.id, deviceName: device.name, agent: agent)
-                guard (try? checked(parent, under: layout.root)) != nil else { continue }
-                let folders = try? files.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.contentModificationDateKey], options: .skipsHiddenFiles)
-                for folder in folders ?? [] where folder.lastPathComponent.hasPrefix("S") {
+                guard (try? checked(parent, under: layout.root)) != nil else { complete = false; continue }
+                let folders: [URL]
+                do { folders = try files.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.contentModificationDateKey]) }
+                catch CocoaError.fileReadNoSuchFile {
+                    if files.fileExists(atPath: parent.deletingLastPathComponent().appendingPathComponent("." + agent.rawValue + ".icloud").path) { complete = false }
+                    continue
+                } catch { complete = false; continue }
+                parents.insert(parent.standardizedFileURL.path)
+                for folder in folders where folder.lastPathComponent.hasPrefix("S") {
                     let date = try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
                     list.append(Candidate(folder: folder, device: device, agent: agent, modified: date ?? .distantPast))
                 }
             }
         }
-        return list.sorted { $0.modified > $1.modified }
+        return (list.sorted { $0.modified > $1.modified }, parents, complete)
     }
 
     func summary(_ item: Candidate) -> SessionSummary {

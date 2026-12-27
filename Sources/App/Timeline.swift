@@ -831,18 +831,25 @@ struct AttachmentRow: View {
     @State private var downloadable: Bool?
 
     var body: some View {
-        HStack {
-            Image(systemName: file.kind == "image" ? "photo" : file.category == nil ? "doc" : "doc.text").foregroundStyle(WS.blue)
-            VStack(alignment: .leading, spacing: 2) {
-                if file.isStandaloneCopy { Text("单列旧副本").font(.caption).foregroundStyle(WS.muted) }
-                Text(verbatim: file.name).lineLimit(1).truncationMode(.middle).help(file.name)
-                if file.category != nil || entry != nil {
-                    detail
-                }
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: file.kind == "image" ? "photo" : file.category == nil ? "doc" : "doc.text")
+                    .foregroundStyle(WS.blue).accessibilityHidden(true)
+                Text(verbatim: file.name).fontWeight(.medium).lineLimit(2).truncationMode(.middle).help(file.name)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
             }
-            Spacer()
-            trailing
+            if file.isStandaloneCopy { Text("单列旧副本").font(.caption).foregroundStyle(WS.muted) }
+            HStack(spacing: 8) {
+                if file.category != nil || entry != nil {
+                    detail.foregroundStyle(WS.muted).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                trailing
+            }
         }.font(.system(size: 13)).padding(8).background(mine ? WS.canvas : WS.surface, in: RoundedRectangle(cornerRadius: 8))
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(file.name)
             .task(id: folder) {
                 downloadable = false
                 guard let folder,
@@ -908,11 +915,13 @@ private struct AttachmentApproval: View {
     var actions = ReaderActions.unavailable
     private var isLocal: Bool { local }
     var body: some View {
+        Text(Self.wording(file.availability, local: isLocal))
+            .font(.system(size: 12)).foregroundStyle(WS.muted).fixedSize(horizontal: false, vertical: true)
+        Spacer(minLength: 0)
         if isLocal, file.availability == .sensitivePending, !file.needsConfirmation {
             Button("确认附件…") { actions.approve(file) }.fixedSize().disabled(busy)
+                .accessibilityLabel("确认附件，\(file.name)")
         }
-        Text(Self.wording(file.availability, local: isLocal))
-            .font(.system(size: 12)).foregroundStyle(WS.muted).fixedSize()
     }
 
     /// What happened to the file and, where this Mac can act, what to do next.
@@ -920,9 +929,9 @@ private struct AttachmentApproval: View {
     /// kept for a file that was already gone when it was archived.
     static func wording(_ availability: AttachmentRef.AttachmentAvailability, local: Bool) -> String {
         switch availability {
-        case .sensitivePending: local ? "待确认，确认后才会上传" : "待确认，需在原设备上确认"
-        case .tooLarge: "超过附件上限，未上传"
-        case .missing: "原文件在归档时已不在，未上传"
+        case .sensitivePending: local ? "待确认，确认后才会归档" : "待确认，需在原设备上确认"
+        case .tooLarge: "超过附件上限，未归档"
+        case .missing: "归档时未找到原文件"
         case .archived, .embedded: "已归档"
         }
     }
@@ -987,7 +996,8 @@ struct FileEntryButtons: View {
                 ProgressView().controlSize(.small).scaleEffect(0.7)
                     .help("正在确认文件")
             } else if case .failed(let reason) = state {
-                Text(reason).font(.system(size: 11)).foregroundStyle(WS.muted).lineLimit(1).help(reason)
+                Text(reason).font(.system(size: 12)).foregroundStyle(WS.attention).lineLimit(3).help(reason)
+                    .fixedSize(horizontal: false, vertical: true)
                 Button(intent.rawValue) { run(intent) }.buttonStyle(.link).fixedSize()
             } else if entry.state == .unverified {
                 // Confirmed in the background, one file at a time; until then

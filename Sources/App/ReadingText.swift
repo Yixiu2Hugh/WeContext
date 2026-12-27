@@ -92,9 +92,9 @@ struct SourceBlock: View {
             }.foregroundStyle(WS.muted)
             Rectangle().fill(WS.line).frame(height: 1)
             // Share one horizontal scroll position across the whole fence.
-            CodeScroll(hit: needle.flatMap { Self.hitPoint(of: $0, in: value) }) {
+            CodeScroll(content: {
                 ReaderPages(raw: value, split: .lines, anchorInRange: needle.flatMap { Self.hitRange(of: $0, in: value) }) { page in code(page) }
-            }.id(value)
+            }, hit: needle.flatMap { Self.hitPoint(of: $0, in: value) }).id(value)
         }.padding(12).background(WS.surface, in: RoundedRectangle(cornerRadius: 9))
     }
 }
@@ -149,7 +149,11 @@ private struct CodeScroll<Content: View>: View {
                         .onChange(of: text.size.width) { textWidth = $0 }
                 })
                 // Inside the sideways scroll view, so the probe finds that scroll view.
-                .background(CodeScrollProbe(hit: hit, width: visibleWidth, scrolled: $scrolled, scrolledX: $scrolledX))
+                .background {
+                    if hit != nil {
+                        CodeScrollProbe(hit: hit, width: visibleWidth, scrolled: $scrolled, scrolledX: $scrolledX)
+                    }
+                }
         }
         .onPreferenceChange(ReadingHit.self) { page in
             pageFrame = page.frame
@@ -158,13 +162,15 @@ private struct CodeScroll<Content: View>: View {
         }
         .background {
             GeometryReader { frame in
-                let place = frame.frame(in: .named("conversation"))
+                // Only the active search hit uses the block's position. Tracking
+                // every fence in conversation coordinates invalidates it on each scroll.
+                let place = hit == nil ? CGRect.zero : frame.frame(in: .named("conversation"))
                 Color.clear.onAppear { visibleWidth = frame.size.width; blockFrame = place }
                     .onChange(of: frame.size.width) { visibleWidth = $0; blockFrame = place }
                     .onChange(of: place) { blockFrame = $0 }
             }
         }
-        .preference(key: ReadingHit.self, value: hitFrame ?? ReadingHit())
+        .preference(key: ReadingHit.self, value: hitFrame)
         .overlay(alignment: .trailing) {
             if textWidth - visibleWidth > 2 {
                 LinearGradient(colors: [.clear, WS.surface], startPoint: .leading, endPoint: .trailing)

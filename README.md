@@ -2,7 +2,7 @@
 
 **换 AI，换电脑，接着聊。**
 
-[**⬇ 下载 Mac 版（1.5.6 · DMG）**](https://help.wshoto.com/resource/490ed910f313413080dd39ef35faa749/cbc3bfaf.dmg)　·　[体验任务交接](https://help.wshoto.com/resource/2f8f537e8d5a4952a4bb52b883a6e39d/02f684f2.html#demo)　·　[查看接入图解](https://help.wshoto.com/resource/2f8f537e8d5a4952a4bb52b883a6e39d/02f684f2.html#guide)　·　[官网](https://help.wshoto.com/resource/2f8f537e8d5a4952a4bb52b883a6e39d/02f684f2.html)
+[**⬇ 下载 Mac 版（1.6.0 · DMG）**](https://help.wshoto.com/resource/a84df9823acf49e4b88bf9012a78e36a/200c0ffd.dmg)　·　[体验任务交接](https://help.wshoto.com/resource/2f8f537e8d5a4952a4bb52b883a6e39d/02f684f2.html#demo)　·　[查看接入图解](https://help.wshoto.com/resource/2f8f537e8d5a4952a4bb52b883a6e39d/02f684f2.html#guide)　·　[官网](https://help.wshoto.com/resource/2f8f537e8d5a4952a4bb52b883a6e39d/02f684f2.html)
 
 适用于 macOS 13 及以上版本，支持 Apple 芯片和 Intel 芯片。
 
@@ -32,9 +32,15 @@ WeContext 把这台 Mac 上 **WorkBuddy、Codex、豆包和豆包工作** 的可
 
 如果还想让家里的 AI 工作台帮你查历史，需要在这台 Mac 上单独授权连接器。
 
+## 如何更新
+
+**还在使用 1.5.6 或更早版本？** 请先手动下载安装一次。退出 WeContext，把新版拖入「应用程序」替换旧版。如提示确认原资料库，请核对文件夹和归档范围，也可以选择「仅浏览资料库」。
+
+**从 1.6.0 起**，WeContext 启动时会检查更新，也可在 WeContext 菜单中选择「检查更新…」。有兼容且通过签名验证的新版时，可选择「立即更新并重启」或「稍后」。安装前会等待资料库操作完成。
+
 ## 第一次使用
 
-1. [下载安装包](https://help.wshoto.com/resource/490ed910f313413080dd39ef35faa749/cbc3bfaf.dmg)，打开 DMG，把 WeContext 拖入「应用程序」，再双击打开。
+1. [下载安装包](https://help.wshoto.com/resource/a84df9823acf49e4b88bf9012a78e36a/200c0ffd.dmg)，打开 DMG，把 WeContext 拖入「应用程序」，再双击打开。
 2. 选择资料库。只在本机查阅可选本地文件夹，需要跨 Mac 同步就选 iCloud 云盘。
 3. 选择要归档的工作台和时间范围。第一次可以先选最近 7 天，保存并归档。
 4. 打开「全部会话」，搜一个项目名、文件名或你记得的半句话。
@@ -59,7 +65,7 @@ WeContext 把这台 Mac 上 **WorkBuddy、Codex、豆包和豆包工作** 的可
 ## 数据与权限
 
 - **存储位置**　WeContext 只读采集选定的原始会话，归档保存在你选择的目录，搜索索引留在本机。选择 iCloud 云盘后，Apple 会在设备间同步资料库。请限制资料库及备份的访问权限。
-- **授权范围**　连接器通过本机回环地址提供只读查询，要求授权凭据。获授权的工作台能查询当前资料库在这台 Mac 上可见的全部历史，包括其他设备同步来的对话。切换资料库后，授权对新库也生效，可随时撤销。
+- **授权范围**　连接器通过本机回环地址提供只读查询，要求授权凭据。获授权的工作台能查询当前资料库在这台 Mac 上可见的全部历史，包括其他设备同步来的对话。授权可随时撤销。连接器的启用状态和授权按资料库分别保存。首次切换到新库时请重新确认。
 - **云端模型**　本地归档和搜索不调用云端模型。AI 工作台可能将检索结果或交接内容发给云端模型。检索会尝试遮盖可识别的密钥和认证凭据，电话、邮箱、路径等个人信息仍可能保留。
 - **文件与清理**　输入文件和产物文件的归档默认关闭，可分别开启。清理归档副本会保留原文件，共享资料库中的删除会同步到其他 Mac。旧版本含有独有内容或新版尚未确认上传时，旧版会暂时保留。
 
@@ -73,12 +79,25 @@ WeContext 把这台 Mac 上 **WorkBuddy、Codex、豆包和豆包工作** 的可
 bash Scripts/build.sh
 ```
 
-脚本为当前 Mac 的处理器架构编译 Release 版本，最后一行给出 `build/local.*/WeContext.app` 的路径。开源构建使用新绘制的几何和字母占位图标，与官网正式分发版的应用图标及客户端图标不同。开源构建不使用正式版的开发者证书签名，也不进行 Apple 公证。SwiftPM 依赖随源码提供，无需下载其他软件包。
+脚本为当前 Mac 的处理器架构编译 Release 版本，最后一行给出 `build/local.*/WeContext.app` 的路径。开源构建使用新绘制的几何和字母占位图标，与官网正式分发版的应用图标及客户端图标不同。开源构建不使用正式版的开发者证书签名，也不进行 Apple 公证。默认构建只依赖随源码提供的 ImporterKit 和系统库，无需联网下载，也不会检查或安装更新。
 
 用合成数据检查导入解析器，可运行 `swift test --package-path ImporterKit`。如果工具链缺少 XCTest，可运行 `swift run --package-path ImporterKit importerkit-selfcheck`。
+
+### 可选的更新模块
+
+正式版的更新功能使用 Sparkle 2.11.1。仅编译这一分支时，在干净的临时源码副本根目录执行以下命令。首次解析需要下载依赖。不要覆盖已有的根目录锁文件。
+
+~~~sh
+test ! -e Package.resolved && cp Packaging/Sparkle/Package.resolved Package.resolved && \
+  WECONTEXT_ENABLE_SPARKLE=1 swift build --force-resolved-versions --product AIConversationSync
+~~~
+
+这条命令只编译和链接。常规发布脚本会将应用和 DMG 送交 Apple 公证。本次改为分步构建，**WeContext 1.6.0（22）应用和 DMG 已用 Developer ID 签名，未经 Apple 公证**。
+
+分发版内置 Sparkle 2.11.1。应用签名不能替代更新签名，应用内安装还需要经过验证的更新清单和 ZIP 签名。公开仓库不含签发资料。
 
 ## 许可
 
 本项目采用 [GNU 通用公共许可证第 3 版](LICENSE)（SPDX 标识为 `GPL-3.0-only`），仅适用第 3 版。
 
-ImporterKit 内置 Zstandard 解码代码，保留原始版权声明和 [BSD 许可](ImporterKit/Sources/CZstd/LICENSE.zstd)。构建脚本会将 `LICENSE` 和 `LICENSE.zstd` 一并复制到应用资源目录。各客户端名称归相应权利人所有。
+ImporterKit 内置 Zstandard 解码代码，保留原始版权声明和 [BSD 许可](ImporterKit/Sources/CZstd/LICENSE.zstd)。可选更新模块的 [Sparkle 许可及第三方声明](Resources/LICENSE.Sparkle) 随源码提供。默认构建会将三份许可一并复制到应用资源目录。各客户端名称归相应权利人所有。

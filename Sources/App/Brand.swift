@@ -17,6 +17,7 @@ enum WS {
     static let selection = pair(0xE3EDFF, 0x253B5D)
     static let ink = pair(0x17243B, 0xF0F3F9)
     static let muted = pair(0x56657B, 0xAFBBCE)
+    static let attention = pair(0x874100, 0xFFBE73)
     static let line = pair(0xDFE5EF, 0x383F4B)
 }
 

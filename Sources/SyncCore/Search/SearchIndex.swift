@@ -38,7 +38,7 @@ public final class SearchIndex: @unchecked Sendable {
     private var readDB: OpaquePointer?
     private let reads = DispatchQueue(label: "com.wshoto.ai-conversation-sync.search.read")
     private let queue = DispatchQueue(label: "com.wshoto.ai-conversation-sync.search")
-    private let fileURL: URL
+    let fileURL: URL
 
     public init(url: URL) throws {
         self.fileURL = url
@@ -93,7 +93,7 @@ public final class SearchIndex: @unchecked Sendable {
     func stamps() throws -> [String:String] {
         try reads.sync {
             var result = [String:String]()
-            for row in try query("SELECT path,stamp FROM indexed_paths", []) {
+            try query("SELECT path,stamp FROM indexed_paths", []) { row in
                 if let path = row[0], let stamp = row[1] { result[path] = stamp }
             }
             return result
@@ -105,17 +105,22 @@ public final class SearchIndex: @unchecked Sendable {
             try execute("BEGIN")
             do {
                 try execute("DELETE FROM docs WHERE folder_path = ?1", [.text(folderPath)])
+                // One statement per replacement. Every column is rebound on each iteration.
+                let insert = try prepare("INSERT INTO docs(session_id, message_id, device_id, agent, title, project, body, sent_at, folder_path) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")
+                defer { sqlite3_finalize(insert) }
+                let projectText = session.projectName ?? session.originProjectPath ?? ""
                 for (position, message) in session.messages.enumerated() {
-                    let projectText = session.projectName ?? session.originProjectPath ?? ""
+                    let body = message.attachments.isEmpty ? message.text
+                        : ([message.text] + message.attachments.map(\.name)).joined(separator: "\n")
                     let sentAtValue: SQLiteValue = message.sentAt.map { .real($0.timeIntervalSince1970) } ?? .real(-1)
                     let row: [SQLiteValue] = [
                         .text(session.id), .text(message.id), .text(deviceID), .text(session.source.rawValue),
-                        .text(position == 0 ? session.title : ""), .text(position == 0 ? projectText : ""), .text(([message.text] + message.attachments.map(\.name)).joined(separator: "\n")), sentAtValue, .text(folderPath),
+                        .text(position == 0 ? session.title : ""), .text(position == 0 ? projectText : ""), .text(body), sentAtValue, .text(folderPath),
                     ]
-                    try execute(
-                        "INSERT INTO docs(session_id, message_id, device_id, agent, title, project, body, sent_at, folder_path) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                        row
-                    )
+                    try bind(row, to: insert)
+                    guard sqlite3_step(insert) == SQLITE_DONE, sqlite3_reset(insert) == SQLITE_OK else {
+                        throw SearchIndexError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+                    }
                 }
                 try execute("INSERT OR REPLACE INTO indexed_paths VALUES(?,?)", [.text(folderPath), .text(stamp)])
                 try execute("COMMIT")
@@ -143,7 +148,14 @@ public final class SearchIndex: @unchecked Sendable {
     }
 
     public func search(_ query: SearchQuery, limit: Int = 200) throws -> [SearchHit] {
+        try search(query, limit: limit, cancellation: nil)
+    }
+
+    /// The operation only cancels its own read. Never interrupt the writer or a later query.
+    public func search(_ query: SearchQuery, limit: Int, cancellation: Operation?) throws -> [SearchHit] {
         try reads.sync { () -> [SearchHit] in
+            if cancellation?.isCancelled == true { throw CancellationError() }
+            guard LocalStateStore.readable(fileURL.deletingLastPathComponent()) else { throw StorageError.libraryChanged }
             let trimmed = query.text.trimmingCharacters(in: .whitespacesAndNewlines)
             // Only rows published by the filtered writer in the same transaction are searchable.
             var clauses = ["folder_path IN (SELECT path FROM indexed_paths)"]
@@ -163,8 +175,10 @@ public final class SearchIndex: @unchecked Sendable {
             let sql = "SELECT session_id, message_id, device_id, agent, title, body, sent_at, folder_path FROM docs"
                 + (clauses.isEmpty ? "" : " WHERE " + clauses.joined(separator: " AND "))
                 + " ORDER BY sent_at DESC LIMIT \(max(1, min(limit, 1000)))"
-            return try self.query(sql, params).map { row in
-                SearchHit(
+            // Build snippets as we step. Holding up to 1,000 full bodies at once is expensive.
+            var hits = [SearchHit]()
+            try self.query(sql, params, cancellation: cancellation) { row in
+                hits.append(SearchHit(
                     sessionID: row[0] ?? "",
                     messageID: row[1] ?? "",
                     deviceID: row[2] ?? "",
@@ -174,8 +188,10 @@ public final class SearchIndex: @unchecked Sendable {
                     sentAt: row[6].flatMap(Double.init).flatMap { $0 < 0 ? nil : Date(timeIntervalSince1970: $0) },
                     isBodyAvailable: true,
                     folderPath: row[7] ?? ""
-                )
+                ))
             }
+            guard LocalStateStore.readable(fileURL.deletingLastPathComponent()) else { throw StorageError.libraryChanged }
+            return hits
         }
     }
 
@@ -188,11 +204,16 @@ public final class SearchIndex: @unchecked Sendable {
         init(stringLiteral value: String) { self = .text(value) }
     }
 
-    private func execute(_ sql: String, _ params: [SQLiteValue] = []) throws {
+    private func prepare(_ sql: String) throws -> OpaquePointer {
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
             throw SearchIndexError.sqlFailed(String(cString: sqlite3_errmsg(db)))
         }
+        return statement
+    }
+
+    private func execute(_ sql: String, _ params: [SQLiteValue] = []) throws {
+        let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
         try bind(params, to: statement)
         let rc = sqlite3_step(statement)
@@ -201,18 +222,32 @@ public final class SearchIndex: @unchecked Sendable {
         }
     }
 
-    private func query(_ sql: String, _ params: [SQLiteValue]) throws -> [[String?]] {
+    // Called only on reads. A LIKE scan can run to completion without returning a single row.
+    private func query(_ sql: String, _ params: [SQLiteValue], cancellation: Operation? = nil,
+                       consume: ([String?]) -> Void) throws {
         let db = readDB
+        if let cancellation {
+            sqlite3_progress_handler(db, 4096, { context in
+                guard let context else { return 1 }
+                return Unmanaged<Operation>.fromOpaque(context).takeUnretainedValue().isCancelled ? 1 : 0
+            }, Unmanaged.passUnretained(cancellation).toOpaque())
+        }
+        defer {
+            if let cancellation {
+                sqlite3_progress_handler(db, 0, nil, nil)
+                withExtendedLifetime(cancellation) {}
+            }
+        }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
             throw SearchIndexError.sqlFailed(String(cString: sqlite3_errmsg(db)))
         }
         defer { sqlite3_finalize(statement) }
         try bind(params, to: statement)
-        var rows: [[String?]] = []
         let count = Int(sqlite3_column_count(statement))
         while true {
             let rc = sqlite3_step(statement)
+            if cancellation?.isCancelled == true { throw CancellationError() }
             if rc == SQLITE_DONE { break }
             guard rc == SQLITE_ROW else { throw SearchIndexError.sqlFailed(String(cString: sqlite3_errmsg(db))) }
             var row: [String?] = []
@@ -225,19 +260,22 @@ public final class SearchIndex: @unchecked Sendable {
                     row.append(nil)
                 }
             }
-            rows.append(row)
+            consume(row)
         }
-        return rows
     }
 
     private func bind(_ params: [SQLiteValue], to statement: OpaquePointer?) throws {
         for (index, value) in params.enumerated() {
             let position = Int32(index + 1)
+            let rc: Int32
             switch value {
             case .text(let text):
-                sqlite3_bind_text(statement, position, text, -1, Self.sqliteTransient)
+                rc = sqlite3_bind_text(statement, position, text, -1, Self.sqliteTransient)
             case .real(let number):
-                sqlite3_bind_double(statement, position, number)
+                rc = sqlite3_bind_double(statement, position, number)
+            }
+            guard rc == SQLITE_OK else {
+                throw SearchIndexError.sqlFailed(String(cString: sqlite3_errstr(rc)))
             }
         }
     }

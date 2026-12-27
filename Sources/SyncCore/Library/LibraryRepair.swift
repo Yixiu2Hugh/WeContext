@@ -56,6 +56,7 @@ public enum LibraryRepair {
     }
 
     public struct Report: Sendable, Hashable {
+        fileprivate var identity: LibraryStamp?
         public var structureValid: Bool
         public var deviceRegistered: Bool
         public var deviceRepaired: Bool
@@ -117,7 +118,8 @@ public enum LibraryRepair {
                                                  agent: entry.source, folderName: entry.folderName)
             let safe = (try? checked(folder, under: root)) != nil
             guard safe, files.fileExists(atPath: folder.path) else {
-                findings.append(Finding(problem: .archiveMissing, sessionID: key, source: entry.source,
+                let problem: CursorProblem = safe && reader.confirmedMissing(folder) ? .archiveMissing : .versionUnreadable
+                findings.append(Finding(problem: problem, sessionID: key, source: entry.source,
                                         version: entry.version, folderName: entry.folderName))
                 continue
             }
@@ -156,27 +158,30 @@ public enum LibraryRepair {
     /// Reads the library and this Mac's state. Writes nothing.
     public static func inspect(root: URL, home: URL, device: DeviceIdentity, settings: LocalSettings,
                               hasConsent: Bool, offline: Bool, state: LocalStateStore,
-                              sourceCount: Int? = nil) -> Report {
-        let valid = structureValid(root: root, home: home)
+                              sourceCount: Int? = nil, rebuildMissing: Bool = true) -> Report {
+        let identity = LibraryLayout.stamp(root: root)
+        let valid = identity != nil && structureValid(root: root, home: home)
         let records = valid && !offline ? deviceRecords(root: root) : []
         let registered = records.contains { $0.id == device.id }
         let sources = offline ? 0 : (sourceCount ?? (valid ? Self.sourceCount(home: home) : 0))
         let progress = state.loadProgress()
         let findings = valid && !offline ? brokenCursors(progress, root: root, deviceID: device.id, deviceName: device.name) : []
         var remaining = progress
-        let retired = retireMissingArchives(progress: &remaining, findings: findings)
+        let retired = rebuildMissing ? retireMissingArchives(progress: &remaining, findings: findings) : []
         let empty = emptyArchives(progress: remaining)
         let unreadable = findings.filter { $0.problem == .versionUnreadable }.count
         let missing = retired.count
         var needs = !registered || sources > 0 || missing > 0
         if progress.isEmpty, sources == 0 { needs = false }
-        let note = describe(registered: registered, sources: sources, empty: empty,
+        let note = !rebuildMissing && findings.contains { $0.problem == .archiveMissing }
+            ? "有会话已移出资料库，已保留归档进度。若要从本机来源恢复，请手动归档。"
+            : describe(registered: registered, sources: sources, empty: empty,
                             broken: missing, unreadable: unreadable, hasConsent: hasConsent, offline: offline,
                             automatic: settings.autoScanOnLaunch)
         let summary = LibraryCheckSummary(devicesRegistered: records.count, localDeviceRegistered: registered,
                                          sourcesScanned: sources, cursorsChecked: remaining.count,
                                          cursorsBroken: findings.count, cursorsEmpty: empty, note: note)
-        return Report(structureValid: valid, deviceRegistered: registered, deviceRepaired: false,
+        return Report(identity: identity, structureValid: valid, deviceRegistered: registered, deviceRepaired: false,
                       summary: summary, findings: findings, retired: retired,
                       needsImport: hasConsent && !offline && needs, authorized: hasConsent && !offline)
     }
@@ -187,13 +192,22 @@ public enum LibraryRepair {
     /// decision, so a caller that forgets to check consent still cannot write on its behalf.
     public static func apply(_ report: inout Report, root: URL, home: URL, device: DeviceIdentity,
                             state: LocalStateStore,
+                            authorization: LibraryAuthorization? = nil,
                             register: ((DeviceIdentity) throws -> Void)? = nil) throws {
         guard report.structureValid, report.authorized else { return }
+        guard let identity = report.identity, identity.belongs(to: root) else { throw StorageError.libraryChanged }
+        let writes = LibraryAuthorization(root: root, parent: authorization ?? LibraryAuthorization(identity), state: state)
+        _ = try writes.checkedPreferences(state)
+        _ = try state.readCommits()
+        guard writes.stamp == identity else { throw StorageError.libraryChanged }
+        try writes.verify()
+        if let saved = try state.identity(), saved != identity { throw StorageError.libraryChanged }
         if !report.deviceRegistered {
             if let register {
                 try register(device)
             } else {
-                try registerDevice(device, root: root, home: home, approvals: state.approvals)
+                try ArchiveWriter(layout: LibraryLayout(root: root, authorization: writes), device: device,
+                                  home: home, approvals: state.approvals).register()
             }
             report.deviceRegistered = true
             report.deviceRepaired = true
@@ -204,8 +218,16 @@ public enum LibraryRepair {
         }
         guard !report.retired.isEmpty else { return }
         var progress = state.loadProgress()
-        let removed = retireMissingArchives(progress: &progress, findings: report.findings)
+        let reader = ArchiveReader(layout: LibraryLayout(root: root))
+        let confirmed = report.findings.filter { finding in
+            guard finding.problem == .archiveMissing, let cursor = progress[finding.sessionID],
+                  cursor.version == finding.version, cursor.folderName == finding.folderName, cursor.source == finding.source else { return false }
+            return reader.confirmedMissing(reader.layout.sessionDirectory(deviceID: device.id, deviceName: device.name,
+                                                                          agent: finding.source, folderName: finding.folderName))
+        }
+        let removed = retireMissingArchives(progress: &progress, findings: confirmed)
         guard !removed.isEmpty else { report.retired = []; return }
+        try writes.verify()
         state.saveProgress(progress)
         report.retired = removed
         report.needsImport = true

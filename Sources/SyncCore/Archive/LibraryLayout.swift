@@ -3,28 +3,44 @@ import Foundation
 public struct LibraryLayout: Sendable {
     public let root: URL
 
-    public init(root: URL) { self.root = root }
+    let writes: LibraryAuthorization
+    public init(root: URL, authorization: LibraryAuthorization? = nil) {
+        self.root = root
+        writes = authorization ?? LibraryAuthorization(root: root)
+    }
 
     public var libraryFile: URL { root.appendingPathComponent("library.json") }
     public var devicesDirectory: URL { root.appendingPathComponent("devices") }
     public var stagingDirectory: URL { root.appendingPathComponent(".staging") }
 
-    /// The stamp of the library folder at `root` as it stands now (see `LibraryStamp`), or
-    /// nil when the folder is not there or is not a directory: nothing identifies it.
+    // Existing releases also created libraries without library.json. An evicted,
+    // invalid or unreadable file is never evidence of such a directory.
     public static func stamp(root: URL) -> LibraryStamp? {
-        var info = stat()
-        guard lstat(root.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
+        var info = stat(), entry = stat()
+        guard root.isFileURL, lstat(root.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
         let record = root.appendingPathComponent("library.json")
-        var libraryID: String?
-        if let data = try? Data(contentsOf: record), let file = try? decode(LibraryFile.self, data) {
-            libraryID = file.libraryID
+        var id: String?
+        if lstat(record.path, &entry) == 0 {
+            guard entry.st_mode & S_IFMT == S_IFREG, entry.st_size <= 65536,
+                  entry.st_flags & UInt32(SF_DATALESS) == 0,
+                  let data = try? Data(contentsOf: record), let file = try? decode(LibraryFile.self, data),
+                  !file.libraryID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            id = file.libraryID
+        } else {
+            guard errno == ENOENT, lstat(root.appendingPathComponent(".library.json.icloud").path, &entry) != 0,
+                  errno == ENOENT else { return nil }
         }
-        return LibraryStamp(path: root.standardizedFileURL.path, device: info.st_dev, inode: Int(info.st_ino), libraryID: libraryID)
+        return LibraryStamp(path: root.standardizedFileURL.path, device: info.st_dev, inode: Int(info.st_ino), libraryID: id)
     }
-    public var localStateDirectory: URL {
+
+    public var legacyDirectory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("com.wshoto.ai-conversation-sync")
             .appendingPathComponent(SHA256Hex.hash(string: root.standardizedFileURL.path))
+    }
+
+    public var localStateDirectory: URL {
+        Self.stamp(root: root)?.directory ?? legacyDirectory
     }
 
     public func deviceDirectory(id: String, name: String) -> URL {
@@ -103,13 +119,33 @@ public struct LibraryFile: Codable, Sendable, Hashable {
 /// one in `library.json`. A scanned source list is bound to the stamp of the library it was
 /// scanned for, and is used only while the stamp is the same.
 ///
-/// Opaque outside the module: the app takes a stamp from `LibraryLayout.stamp(root:)` and
-/// hands it to `ScannedSources.keep` and `take`, and that is all it does with one. The parts
-/// are the module's own, so nothing outside can read what a folder is identified by, build a
-/// stamp that names a folder it did not read, or compare one with anything but another
-/// stamp. A release shows the type and its equality and nothing more; the parts are readable
-/// in debug builds only, for the tests that pin what a stamp is made of.
-public struct LibraryStamp: Sendable, Hashable {
+/// The same identity scopes the local catalog, index, recovery journals and write grant.
+public struct LibraryStamp: Sendable, Hashable, Codable {
+    public enum Status { case current, unavailable, replaced }
+    public var status: Status {
+        let root = URL(fileURLWithPath: path)
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return .unavailable }
+        guard matches(info) else { return .replaced }
+        guard let actual = LibraryLayout.stamp(root: root) else { return .unavailable }
+        if libraryID != nil && actual.libraryID == nil { return .unavailable }
+        return actual == self ? .current : .replaced
+    }
+
+    func matches(_ info: stat) -> Bool {
+        info.st_mode & S_IFMT == S_IFDIR && device == info.st_dev && inode == Int(info.st_ino)
+    }
+
+    public func belongs(to root: URL) -> Bool { path == root.standardizedFileURL.path }
+
+    public var directory: URL {
+        let digest = SHA256Hex.hash(string: "\(device):\(inode):" + (libraryID ?? ""))
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("com.wshoto.ai-conversation-sync/bound-v1")
+            .appendingPathComponent(digest)
+            .appendingPathComponent(SHA256Hex.hash(string: path))
+    }
+
     let path: String
     let device: Int32
     let inode: Int

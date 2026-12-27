@@ -62,6 +62,7 @@ struct QuestionOutline: View {
     let select: (OutlineQuestion) -> Void
     @State private var hovering: Int?
     @State private var showing = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geometry in
@@ -73,7 +74,8 @@ struct QuestionOutline: View {
                 Button { hovering = nil; showing.toggle() } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "list.bullet.indent")
-                        Text("\(items.count) 轮对话")
+                        Text(items.count > 1 ? "提问目录  \(turn) / \(items.count)" : "提问目录  \(items.count) 轮")
+                            .monospacedDigit()
                     }
                     .padding(.horizontal, 6)
                     .frame(height: 32)
@@ -82,6 +84,7 @@ struct QuestionOutline: View {
                 .buttonStyle(ReaderQuietStyle())
                 .disabled(items.isEmpty)
                 .accessibilityLabel("提问目录，\(items.count) 轮对话")
+                .accessibilityValue(items.isEmpty ? "" : "当前第 \(turn) 轮")
                 .help("提问目录（⇧⌘O）")
                 .keyboardShortcut("o", modifiers: [.command, .shift])
                 .popover(isPresented: $showing, arrowEdge: .bottom) {
@@ -97,6 +100,8 @@ struct QuestionOutline: View {
                         .frame(height: 32).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).foregroundStyle(WS.blue)
+                .keyboardShortcut("j", modifiers: [.command, .shift])
+                .help("跳到最后一轮  ⇧⌘J")
             }
             .font(.system(size: 13))
             .lineLimit(1)
@@ -124,7 +129,7 @@ struct QuestionOutline: View {
                         .focusable(false)
                         .accessibilityLabel("第 \(item.turn) 轮，\(item.title)")
                         .accessibilityAddTraits(active ? .isSelected : [])
-                        .animation(.spring(response: 0.22, dampingFraction: 0.82), value: hovering)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
                     }
                 }
                 .background(OutlineHover { offset in
@@ -166,54 +171,136 @@ struct QuestionOutline: View {
     }
 }
 
+// The AppKit field editor consumes Up/Down as caret commands before SwiftUI's
+// onMoveCommand runs. Handle the editor's commands locally, after input methods.
+private struct QuestionSearch: NSViewRepresentable {
+    @Binding var query: String
+    let refocus: UUID
+    let move: (Int) -> Void
+    let submit: () -> Void
+    let close: () -> Void
+
+    final class Field: NSTextField, NSTextFieldDelegate {
+        var actions: QuestionSearch?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil { focusEditor() }
+        }
+        func focusEditor() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let window = self.window else { return }
+                window.makeFirstResponder(self)
+            }
+        }
+        func controlTextDidChange(_ obj: Notification) {
+            actions?.query = currentEditor()?.string ?? stringValue
+        }
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            guard let actions, !textView.hasMarkedText() else { return false }
+            switch selector {
+            case #selector(NSResponder.moveUp(_:)): actions.move(-1)
+            case #selector(NSResponder.moveDown(_:)): actions.move(1)
+            case #selector(NSResponder.insertNewline(_:)): actions.submit()
+            case #selector(NSResponder.cancelOperation(_:)): actions.close()
+            default: return false
+            }
+            return true
+        }
+    }
+    func makeNSView(context: Context) -> Field {
+        let field = Field()
+        field.delegate = field
+        field.placeholderString = "搜索提问或输入轮次"
+        field.setAccessibilityLabel("搜索提问或输入轮次")
+        field.bezelStyle = .roundedBezel
+        field.controlSize = .large
+        field.font = .systemFont(ofSize: NSFont.systemFontSize)
+        field.usesSingleLineMode = true
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+    func updateNSView(_ field: Field, context: Context) {
+        if let old = field.actions, old.refocus != refocus { field.focusEditor() }
+        field.actions = self
+        if field.stringValue != query && (field.currentEditor() as? NSTextView)?.hasMarkedText() != true {
+            field.stringValue = query
+        }
+    }
+}
+
 struct QuestionPicker: View {
     let items: [OutlineQuestion]
     let turn: Int
     let select: (OutlineQuestion) -> Void
     @State private var query = ""
     @State private var selection: String?
-    @FocusState private var searching: Bool
+    @State private var refocus = UUID()
+    @Environment(\.dismiss) private var dismiss
+
+    // A literal round number wins over incidental digits in earlier questions.
+    // Keep the substring results too, e.g. for a date or product model.
+    static func results(_ items: [OutlineQuestion], query: String) -> [OutlineQuestion] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return items }
+        var matches = items.filter { $0.title.localizedCaseInsensitiveContains(term) }
+        if let number = Int(term), let exact = items.first(where: { $0.turn == number }) {
+            matches.removeAll { $0.id == exact.id }
+            matches.insert(exact, at: 0)
+        }
+        return matches
+    }
 
     var body: some View {
-        let matches = query.isEmpty ? items : items.filter {
-            $0.title.localizedCaseInsensitiveContains(query) || String($0.turn) == query
-        }
+        let matches = Self.results(items, query: query)
         VStack(alignment: .leading, spacing: 8) {
-            Text("提问目录 · \(items.count) 轮").font(.headline)
-            TextField("搜索提问或输入轮次", text: $query)
-                .focused($searching)
-                .onSubmit {
-                    if let item = matches.first(where: { $0.id == selection }) ?? matches.first { select(item) }
-                }
-                .onChange(of: query) { _ in selection = matches.first?.id }
-                .onMoveCommand { direction in
-                    guard !matches.isEmpty, direction == .up || direction == .down else { return }
-                    let index = matches.firstIndex { $0.id == selection } ?? 0
-                    selection = matches[max(0, min(matches.count - 1, index + (direction == .up ? -1 : 1)))].id
-                }
+            HStack {
+                Text("提问目录").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Text(query.isEmpty ? "第 \(turn) / \(items.count) 轮" : "\(matches.count) 条匹配")
+                    .monospacedDigit().foregroundStyle(WS.muted)
+            }
+            QuestionSearch(query: $query, refocus: refocus, move: { delta in
+                guard !matches.isEmpty else { return }
+                let index = matches.firstIndex { $0.id == selection } ?? 0
+                selection = matches[max(0, min(matches.count - 1, index + delta))].id
+            }, submit: {
+                let results = Self.results(items, query: query)
+                if let item = results.first(where: { $0.id == selection }) ?? results.first { select(item) }
+            }, close: { dismiss() })
+            .onChange(of: query) { value in selection = Self.results(items, query: value).first?.id }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 2) {
                         ForEach(matches) { item in
                             Button { select(item) } label: {
-                                HStack {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
                                     Text("\(item.turn)").monospacedDigit().foregroundStyle(WS.muted)
-                                    Text(verbatim: item.title).lineLimit(1)
+                                        .frame(minWidth: 26, alignment: .trailing)
+                                    Text(verbatim: item.title).lineLimit(2).multilineTextAlignment(.leading)
+                                        .foregroundStyle(selection == item.id ? WS.blue : WS.ink)
                                     Spacer(minLength: 0)
-                                    if item.turn == turn { Image(systemName: "checkmark").foregroundStyle(WS.blue) }
+                                    if item.turn == turn { Image(systemName: "checkmark").foregroundStyle(WS.blue).accessibilityHidden(true) }
                                 }.padding(7).contentShape(Rectangle())
                                     .background(selection == item.id ? WS.selection : .clear, in: RoundedRectangle(cornerRadius: 6))
-                            }.buttonStyle(ReaderQuietStyle()).id(item.id)
+                            }.buttonStyle(ReaderQuietStyle()).id(item.id).help(item.title)
+                                .accessibilityLabel("第 \(item.turn) 轮，\(item.title)")
+                                .accessibilityValue(item.turn == turn ? "正在阅读" : "")
+                                .accessibilityAddTraits(selection == item.id ? .isSelected : [])
                         }
-                        if matches.isEmpty { Text("没有匹配的提问").foregroundStyle(WS.muted).padding() }
+                        if matches.isEmpty {
+                            VStack(spacing: 10) {
+                                Text("没有匹配的提问").foregroundStyle(WS.muted)
+                                Button("查看全部提问") { query = ""; refocus = UUID() }
+                            }.padding()
+                        }
                     }
                 }.onChange(of: selection) { id in if let id { proxy.scrollTo(id) } }
             }
+            Text("↑↓ 选择     回车跳转     Esc 关闭").font(.system(size: 12)).foregroundStyle(WS.muted)
         }
-        .padding(14).frame(width: 310, height: 360)
+        .padding(14).frame(minWidth: 310, idealWidth: 360, maxWidth: 360, minHeight: 360, idealHeight: 420, maxHeight: 420)
         .onAppear {
             selection = items.first(where: { $0.turn == turn })?.id ?? items.first?.id
-            searching = true
         }
     }
 }

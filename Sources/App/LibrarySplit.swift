@@ -6,6 +6,8 @@ struct LibrarySplit: Codable, Equatable {
     var devices: CGFloat?
     var sessions: CGFloat?
     var collapsedSessions: CGFloat?
+    static let minimumWidth: CGFloat = 720
+    static let threeColumnWidth: CGFloat = 196 + 250 + 490 + 2
 
     static func load(_ defaults: UserDefaults = .standard) -> Self {
         guard let data = defaults.data(forKey: key),
@@ -28,7 +30,9 @@ struct LibrarySplit: Codable, Equatable {
     func layout(_ width: CGFloat, hidden: Bool) -> Layout {
         let budget = width - 490 - (hidden ? 1 : 2)
         let side = hidden ? 0 : max(196, min(devices ?? (width < 1120 ? 200 : 220), 380, budget - 250))
-        let limit = min(640, budget - side)
+        // In two columns the reader can yield up to 21 points. Never let a
+        // transient constraint overwrite the user's preferred column widths.
+        let limit = max(250, min(640, budget - side))
         let preferred = hidden ? collapsedSessions : sessions
         let list = max(250, min(preferred ?? min(364, max(278, width * 0.27)), limit))
         return Layout(devices: side, sessions: list, maxSessions: limit, hidden: hidden)

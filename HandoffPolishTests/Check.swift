@@ -147,12 +147,18 @@ enum HandoffPolishCheck {
             let defaults = UserDefaults(suiteName: suite)!
             defer { defaults.removePersistentDomain(forName: suite) }
             let model = AppModel(appearanceDefaults: defaults)
-            model.root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            model.choosing = false
+            let fixture = isolated.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: false)
+            func openFixture(authorized: Bool) {
+                UserDefaults.standard.set(authorized, forKey: "import." + SHA256Hex.hash(string: fixture.path))
+                model.testOpen(fixture, delay: nil)
+                spin { model.root == fixture && model.idleForTest && !model.preparingLibrary }
+            }
+            openFixture(authorized: false)
             expect(model.archiveMode == "仅浏览", "unconsented library reports browse only")
             expect(!model.canArchive, "unconsented library cannot archive")
             let key = "import." + SHA256Hex.hash(string: model.root!.path)
-            UserDefaults.standard.set(true, forKey: key)
+            openFixture(authorized: true)
             defer { UserDefaults.standard.removeObject(forKey: key) }
             model.settings.autoScanOnLaunch = false
             expect(model.archiveMode == "手动归档", "consented library with auto off reports manual")
@@ -165,8 +171,8 @@ enum HandoffPolishCheck {
             model.setBrowseOnly()
             expect(model.archiveMode == "仅浏览", "set browse only revokes consent and reports browse only")
             expect(model.stopped, "set browse only stops automatic entry points")
+            openFixture(authorized: true)
             model.busy = true
-            UserDefaults.standard.set(true, forKey: key)
             model.setBrowseOnly()
             expect(model.archiveMode != "仅浏览", "set browse only refuses while archiving")
             model.busy = false
@@ -262,8 +268,8 @@ enum HandoffPolishCheck {
             model.testHandoff(false)
             model.followSource()
             expect(model.choices == nil, "follow source clears the target once idle")
-            model.root = root
-            model.choosing = false
+            model.testOpen(root, delay: nil)
+            spin { model.idleForTest && !model.opening && !model.preparingLibrary }
             model.selected = row
             model.loaded = loaded
             model.choices = .workbuddy
@@ -675,13 +681,16 @@ enum HandoffPolishCheck {
             //    one deferred pass the running import's completion starts, and stop must withdraw it.
             let onboard = try library("pend-onboard")
             let onboarding = AppModel(appearanceDefaults: UserDefaults(suiteName: "com.wshoto.handoff-onboard." + UUID().uuidString)!)
-            UserDefaults.standard.set(true, forKey: "import." + SHA256Hex.hash(string: onboard.path))
+            // A first run has no previous grant. A grant with missing settings is a recovery case.
+            expect(!UserDefaults.standard.bool(forKey: "import." + SHA256Hex.hash(string: onboard.path)),
+                   "onboarding: a new library starts without a previous grant")
             onboarding.settings = LocalSettings(historyRange: .year)
             onboarding.estimate(onboard)
             spin { onboarding.preview != nil }
             onboarding.settings = LocalSettings(historyRange: .year, autoScanOnLaunch: false)
             onboarding.confirm(true)
             let afterConfirm = onboarding.scanCount
+            expect(onboarding.canArchive && afterConfirm == 1, "onboarding: explicit confirmation starts the first import")
             for _ in 0..<15 { onboarding.syncNow() }
             expect(onboarding.deferredManual,
                    "onboarding: repeated syncs during configuring leave one deferred pass, pending=\(onboarding.pendingExplicitRequestVisible) scans=\(onboarding.scanCount)")
@@ -827,6 +836,13 @@ enum HandoffPolishCheck {
             // and the appearance the user picked in that sheet is saved too, exactly as before.
             try FileManager.default.removeItem(at: settingsFile)
             draft?.wrappedValue.historyRange = .week
+            // Removing the obstruction alone leaves a known settings file missing.
+            // Restore its original bytes before expecting the retry to succeed.
+            act(.save, "retry with settings still missing")
+            expect(model.preferences && !model.saveFailure.isEmpty && model.settings == keptSettings
+                   && !FileManager.default.fileExists(atPath: settingsFile.path),
+                   "save sheet: a missing known file cannot be replaced with defaults")
+            try before.write(to: settingsFile, options: .atomic)
             let appearance = model.appearance
             model.appearance = appearance == .light ? .dark : .light
             act(.save, "retry after fix")
@@ -1143,6 +1159,12 @@ enum HandoffPolishCheck {
                 defaults.removeObject(forKey: "libraryRoot")
                 if scenario != "first" { defaults.set(true, forKey: key) }
                 if scenario == "switch" {
+                    // A previously authorized target must have an actual binding, just
+                    // like the authorized and browse cases. A path flag alone is legacy.
+                    model.testOpen(target, delay: nil)
+                    spin { model.idleForTest }
+                    expect(model.root == target && model.canArchive && model.scanCount == 0,
+                           "switch previously authorized target is bound without scanning")
                     let old = isolated.appendingPathComponent(UUID().uuidString, isDirectory: true)
                     try fm.createDirectory(at: old, withIntermediateDirectories: true)
                     model.estimate(old)

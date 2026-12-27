@@ -128,22 +128,40 @@ enum MemoryField: String, CaseIterable {
         server = service ?? MemoryServer(stateDirectory: state)
     }
 
-    func setDirectory(_ next: URL?) {
-        guard directory != next else { return }
+    // AppModel supplies a device folder scoped by the confirmed physical
+    // library and its path. Keep existing explicit choices for migrated folders.
+    private var preparedDirectory: URL?
+    private var consentKey: String? {
+        preparedDirectory.map { "memory.migrated.v1." + SHA256Hex.hash(string: $0.standardizedFileURL.path) }
+    }
+
+    func setDirectory(_ next: URL?, deferUntilRequested: Bool = false) {
+        guard preparedDirectory != next || next == nil && enabled else { return }
         stop()
-        directory = next
+        preparedDirectory = next
+        enabled = consentKey.map { defaults.bool(forKey: $0) } ?? false
+        // A cache-only reader can opt into MCP without first allowing imports.
+        directory = deferUntilRequested && !visible && !enabled ? nil : next
         start()
     }
 
     func setEnabled(_ value: Bool) {
-        guard value != enabled, !value || directory != nil else { return }
+        guard value != enabled, let consentKey else { return }
+        if value {
+            guard let preparedDirectory, LocalStateStore.readable(preparedDirectory) else {
+                notice = "资料库已切换，请重新确认。"
+                return
+            }
+        }
+        defaults.set(value, forKey: consentKey)
+        if value { directory = preparedDirectory }
         enabled = value
-        defaults.set(value, forKey: Self.key)
         if value { start() } else { stop() }
     }
 
     func start() {
-        guard enabled, !running, let directory else { return }
+        guard enabled, !running, let directory, let consentKey, defaults.bool(forKey: consentKey),
+              LocalStateStore.readable(directory) else { return }
         do {
             try server.start(localDirectory: directory)
             running = true
@@ -166,6 +184,8 @@ enum MemoryField: String, CaseIterable {
 
     func show() {
         visible = true
+        if preparedDirectory == nil { enabled = false }
+        directory = preparedDirectory
         authorized = server.authorized
         refresh()
     }
@@ -189,6 +209,14 @@ enum MemoryField: String, CaseIterable {
 
     func canCopy(_ client: AgentKind) -> Bool {
         visible && running && authorized.contains(client) && tokens[client] != nil
+    }
+
+    func connect(_ client: AgentKind, copying field: MemoryField, rotating: Bool, confirmedDirectory: URL?) {
+        guard confirmedDirectory == directory else {
+            notice = "资料库已切换，请重新确认。"
+            return
+        }
+        connect(client, copying: field, rotating: rotating)
     }
 
     func connect(_ client: AgentKind, copying field: MemoryField, rotating: Bool) {

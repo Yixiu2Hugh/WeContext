@@ -3,9 +3,61 @@ import SyncCore
 import ImporterKit
 
 func elapsed(_ start: Date) -> String { String(format: "%.3f", -start.timeIntervalSinceNow) }
+// Two complete, independently published versions of the same session. The first is
+// the original tree saved before the scan, the second comes from the new publication.
+// This library has its own current pointer, cache and index. Do not run cleanup here.
+func checkDualVersion(home: URL, row: SessionSummary, expected: ArchivedSession) throws {
+    let fm = FileManager.default
+    // Directory enumeration may return /private/var even when Foundation's
+    // temporary directory resolves to /var. Build the exact same absolute ID.
+    let dual = home.appendingPathComponent("dual")
+    guard let physical = realpath(dual.path, nil) else { throw CocoaError(.fileReadUnknown) }
+    defer { free(physical) }
+    let layout = LibraryLayout(root: URL(fileURLWithFileSystemRepresentation: physical, isDirectory: true, relativeTo: nil))
+    let reader = ArchiveReader(layout: layout)
+    let folder = layout.sessionDirectory(deviceID: row.deviceID, deviceName: row.deviceName,
+                                         agent: row.agent, folderName: row.folder.lastPathComponent)
+    let local = home.appendingPathComponent("dual-local")
+    let cache = try LibraryCache(directory: local)
+    let index = try SearchIndex(url: local.appendingPathComponent("index.sqlite"))
+    func refresh() throws {
+        try cache.refresh(reader: reader, index: index) { _ in }
+    }
+    let original = try reader.load(sessionFolder: folder)
+    precondition(original.version == 1 && !original.fallback && original.session.id == expected.id)
+    let version = "versions/00000002"
+    try fm.copyItem(at: row.folder.appendingPathComponent(version), to: folder.appendingPathComponent(version))
+    let current = folder.appendingPathComponent("current.json")
+    try Data(contentsOf: row.folder.appendingPathComponent("current.json")).write(to: current, options: .atomic)
+    let versions = try fm.contentsOfDirectory(atPath: folder.appendingPathComponent("versions").path).sorted()
+    precondition(versions == ["00000001", "00000002"])
+    let second = try reader.load(sessionFolder: folder)
+    precondition(second.version == 2 && !second.fallback && second.session == expected && second.session != original.session)
+    try refresh()
+    let row = try cache.snapshot().first { $0.id == folder.path }!
+    precondition(row.version == 2)
+    let missing = folder.appendingPathComponent("versions/00000002/events/session.json")
+    let bytes = try Data(contentsOf: missing)
+    try fm.removeItem(at: missing)
+    let fallback = try reader.load(sessionFolder: row.folder)
+    try refresh()
+    let retained = try cache.load(row)
+    precondition(fallback.version == 1 && fallback.fallback && retained.version == 2)
+    precondition(fallback.session == original.session && retained.session == expected)
+    try bytes.write(to: missing)
+    try refresh()
+    let recovered = try cache.snapshot().first { $0.id == row.id }
+    precondition(recovered?.status == "本地可读")
+    let cold = try reader.load(sessionFolder: folder)
+    precondition(!cold.fallback && cold.version == 2 && cold.session == expected)
+    print("dual versions: fallback v1, cache v2 and cold recovery passed")
+}
+
 func run() throws {
     let fm = FileManager.default
-    let home = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+    // Optional isolated, physical fixture base. Preserve the standard temporary default.
+    let base = ProcessInfo.processInfo.environment["PERF_FIXTURE_ROOT"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+    let home = (base ?? fm.temporaryDirectory).resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
     defer { try? fm.removeItem(at: home) }
     let library = home.appendingPathComponent("library")
     let local = home.appendingPathComponent("local")
@@ -85,6 +137,8 @@ func run() throws {
     let stable = try stamps()
     let afterScan = try Data(contentsOf: progress)
     precondition(initial == stable && beforeScan == afterScan)
+    // Freeze genuine v1 publications before the normal scan converges to a single version.
+    try fm.copyItem(at: library, to: home.appendingPathComponent("dual"))
     for url in changed {
         try (Data(contentsOf: url) + SyntheticFixture.make(.workbuddy, id: "extra", text: "增量验证", date: dates.now)).write(to: url)
     }
@@ -106,18 +160,31 @@ func run() throws {
     let hidden = try index.search(SearchQuery(text: "hiddenprobe"))
     precondition(hits.count == 3 && hidden.isEmpty)
     let row = try cache.snapshot().first { $0.version == 2 }!
+    let versions = try fm.contentsOfDirectory(atPath: row.folder.appendingPathComponent("versions").path)
+    precondition(versions == ["00000002"])
+    let expected = try reader.load(sessionFolder: row.folder)
+    precondition(expected.version == 2 && !expected.fallback)
+    try checkDualVersion(home: home, row: row, expected: expected.session)
+
     let missing = row.folder.appendingPathComponent("versions/00000002/events/session.json")
     let bytes = try Data(contentsOf: missing)
     try fm.removeItem(at: missing)
-    let fallback = try reader.load(sessionFolder: row.folder)
+    let unavailable = try? reader.load(sessionFolder: row.folder)
+    let fast = try? reader.loadTranscriptFirst(sessionFolder: row.folder)
+    precondition(unavailable == nil && fast == nil)
     try refresh()
-    let retained = try cache.load(row)
-    precondition(fallback.version == 1 && fallback.fallback && retained.version == 2)
+    let cachedRow = try cache.snapshot().first { $0.id == row.id }!
+    let retained = try cache.load(cachedRow)
+    precondition(cachedRow.status == "本机缓存" && retained.fallback && retained.version == 2 && retained.session == expected.session)
     try bytes.write(to: missing)
     try refresh()
     let recovered = try cache.snapshot().first { $0.id == row.id }
     precondition(recovered?.status == "本地可读")
-    print("fallback and recovery passed")
+    let cold = try reader.load(sessionFolder: row.folder)
+    let recoveredFast = try reader.loadTranscriptFirst(sessionFolder: row.folder)
+    precondition(!cold.fallback && cold.version == 2 && cold.session == expected.session)
+    precondition(!recoveredFast.fallback && recoveredFast.version == 2 && recoveredFast.session == expected.session)
+    print("single version: cold unavailable, cache v2 and cold recovery passed")
     let snapshot = try stamps()
     let rebuilt = try SearchIndex(url: local.appendingPathComponent("rebuilt.sqlite"))
     try cache.refresh(reader: reader, index: rebuilt) { _ in }

@@ -9,6 +9,7 @@ private extension View {
 
     func setupHeading() -> some View {
         font(.system(size: 17, weight: .semibold)).foregroundStyle(WS.ink)
+            .accessibilityAddTraits(.isHeader)
     }
 }
 
@@ -29,6 +30,8 @@ struct RangeField: View {
     var body: some View {
         let settings = draft ?? $model.settings
         let earliest = settings.wrappedValue.historyRange.earliestDate(at: Date())
+        let rolling = draft == nil || settings.wrappedValue.rollingRetention == true ||
+            settings.wrappedValue.historyRange != model.settings.historyRange
         VStack(alignment: .leading, spacing: 12) {
             Text("本机同步范围").setupHeading()
             Picker("本机同步范围", selection: settings.historyRange) {
@@ -39,7 +42,9 @@ struct RangeField: View {
                 Toggle("包含后台自动化", isOn: settings.includeAutomations)
                 Toggle("包含子 Agent 会话", isOn: settings.includeSubagents)
             }.toggleStyle(.checkbox)
-            Text("只存档所选期限内的对话，过期后会自动移除。共享资料库中的移除会同步到其他电脑，AI 应用里的原始对话不会被删除。").setupNote()
+            Text(rolling
+                 ? "启用归档后，过期会话将按期限清理，移除会同步到共享库的其他 Mac。AI 应用里的原始对话保留。"
+                 : "尚未开启滚动清理。更改期限会启用清理，移除会同步到共享库的其他 Mac。AI 应用里的原始对话保留。").setupNote()
         }
     }
 }
@@ -80,10 +85,11 @@ struct Welcome: View {
         GeometryReader { geometry in
             VStack(spacing: 0) {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: model.candidate == nil ? 20 : 16) {
                         HStack(spacing: 16) {
                             Image(nsImage: NSApp.applicationIconImage).resizable()
-                                .frame(width: 64, height: 64).accessibilityHidden(true)
+                                .frame(width: 52, height: 52).clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(productName).font(.system(size: 20, weight: .semibold))
                                 Label(model.device.name, systemImage: "desktopcomputer").setupNote()
@@ -95,7 +101,7 @@ struct Welcome: View {
                             choices
                         }
                         if !model.hint.isEmpty {
-                            Label(model.hint, systemImage: "exclamationmark.triangle")
+                            Label(model.hint, systemImage: "exclamationmark.triangle").foregroundStyle(WS.attention)
                                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                         }
                     }
@@ -106,7 +112,7 @@ struct Welcome: View {
                 .id(model.candidate)
                 if model.candidate != nil {
                     if !model.saveFailure.isEmpty {
-                        Label(model.saveFailure, systemImage: "exclamationmark.triangle")
+                        Label(model.saveFailure, systemImage: "exclamationmark.triangle").foregroundStyle(WS.attention)
                             .fixedSize(horizontal: false, vertical: true).padding(8)
                     }
                     Rectangle().fill(WS.line).frame(height: 1)
@@ -115,7 +121,8 @@ struct Welcome: View {
                         Spacer()
                         Button("仅浏览资料库") { model.confirm(false) }
                             .help("只查看已有归档，停用本机自动导入")
-                        Button("确认并开始归档") { model.confirm(true) }
+                            .accessibilityHint("只查看并下载已有记录，不归档本机对话")
+                        Button(model.confirmingLegacyPolicy ? "确认原库并开始归档" : "确认并开始归档") { model.confirm(true) }
                             .buttonStyle(.borderedProminent).tint(WS.action)
                             .disabled(model.preview == nil)
                     }.controlSize(.large).frame(width: min(640, max(0, geometry.size.width - 48))).padding(.vertical, 16)
@@ -128,21 +135,21 @@ struct Welcome: View {
 
     @ViewBuilder private var choices: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("选择资料库").setupHeading()
-            Text("在不同的 Mac 上选择同一个云盘文件夹，就能查看彼此的对话。每台 Mac 只写入自己的记录。")
+            Text("对话要存在哪里？").setupHeading()
+            Text("资料库保存对话和附件。下一步会预览本机来源，确认前不会导入或写入资料库。")
                 .setupNote()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         VStack(spacing: 12) {
             let location = AppModel.cloudLibrary(in: model.cloud, current: model.root)
-            LibraryChoice(symbol: "icloud.fill", title: "使用 iCloud 云盘", detail: "默认位置 · iCloud 云盘 / \(location.lastPathComponent)", primary: true) {
+            LibraryChoice(symbol: "icloud.fill", title: "通过 iCloud 在多台 Mac 间同步", detail: "在各台 Mac 选择同一位置 · iCloud 云盘 / \(location.lastPathComponent)", primary: true) {
                 model.estimate(location)
             }.keyboardShortcut(.defaultAction)
-            LibraryChoice(symbol: "folder.fill", title: "选择本地文件夹或已有资料库…", detail: "打开已有资料库时，选择包含 devices 的文件夹。") {
+            LibraryChoice(symbol: "folder.fill", title: "选择本地文件夹或已有资料库…", detail: "仅在本机使用可选非云盘文件夹。已有资料库请选择包含 devices 的文件夹。") {
                 model.pick()
-            }
+            }.keyboardShortcut("o", modifiers: .command).help("选择文件夹  ⌘O")
         }
-        Text("下一步预览本机来源。确认前不会导入对话或写入资料库。").setupNote()
+        Label("每台 Mac 只写入自己的对话。只想查看其他设备的记录，下一步可选「仅浏览资料库」。", systemImage: "eye").setupNote()
         if model.root != nil {
             Button("返回当前资料库") { model.choosing = false }.keyboardShortcut(.cancelAction)
         }
@@ -165,18 +172,19 @@ struct Welcome: View {
 
     @ViewBuilder private func confirmation(_ url: URL) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("确认归档位置").setupHeading()
+            Text("确认资料库和本机归档范围").setupHeading()
             LibraryPath(url: url)
         }
         VStack(alignment: .leading, spacing: 8) {
             if let preview = model.preview {
                 let agents = AgentKind.allCases.filter { preview.perAgent[$0, default: 0] > 0 }
                 if !agents.isEmpty {
+                    Text("本机发现 \(preview.candidateSessions) 个候选会话").font(.system(size: 14, weight: .semibold))
                     ViewThatFits(in: .horizontal) {
                         estimates(agents, preview, columns: 2)
                         estimates(agents, preview, columns: 1)
                     }.monospacedDigit()
-                    Text("预估容量  \(ByteCountFormatter.string(fromByteCount: Int64(preview.estimatedBytes), countStyle: .file))").setupNote()
+                    Text("本机来源约 \(ByteCountFormatter.string(fromByteCount: Int64(preview.estimatedBytes), countStyle: .file))，实际归档量取决于下方范围和会话类型。").setupNote()
                     let tasks = agents.filter(\.isDoubaoTask)
                     if !tasks.isEmpty {
                         Text(tasks.map(\.displayName).joined(separator: "和") + AgentKind.taskNote + "。").setupNote()
@@ -184,8 +192,6 @@ struct Welcome: View {
                 }
                 if preview.candidateSessions == 0 || !preview.inventory.warnings.isEmpty {
                     Label(preview.candidateSessions == 0 ? "未找到会话。请检查本机记录和读取权限，或仅浏览资料库。" : "部分来源可能未计入，请检查读取权限。", systemImage: "exclamationmark.triangle").setupNote()
-                } else {
-                    Text("以上为本机全部来源的估算，实际归档量取决于同步范围和会话类型。").setupNote()
                 }
             } else {
                 HStack { ProgressView().controlSize(.small); Text("正在只读统计本机来源…") }
@@ -205,6 +211,13 @@ private final class ArchiveSettingsDraft: ObservableObject {
 // for every library saved before the switches existed; existing records are never re-copied.
 struct FileSyncToggles: View {
     @Binding var settings: LocalSettings
+
+    static func cleanupScope(_ settings: LocalSettings) -> String {
+        var names = [String]()
+        if !settings.syncInputFiles && settings.clearInputCopies == true { names.append("输入文件") }
+        if !settings.syncOutputFiles && settings.clearOutputCopies == true { names.append("产物文件") }
+        return names.joined(separator: "和")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -226,11 +239,11 @@ struct FileSyncToggles: View {
                     set: { settings.clearOutputCopies = $0 ? true : nil }))
                     .toggleStyle(.checkbox).padding(.leading, 16)
             }
-            if settings.clearInputCopies == true || settings.clearOutputCopies == true {
-                Text("保存后将清除本机归档的所选文件副本，包括历史版本。共享库中的删除会同步至其他 Mac。原文件和其他设备生成的归档不受影响。")
-                    .fixedSize(horizontal: false, vertical: true).foregroundStyle(.orange)
+            if !Self.cleanupScope(settings).isEmpty {
+                Label("清理时会移除本机归档的所选副本，删除会同步到共享库。旧版本先移入待清理目录，后续维护时才删除。原文件和其他设备的归档保留。", systemImage: "exclamationmark.triangle")
+                    .fixedSize(horizontal: false, vertical: true).foregroundStyle(WS.attention)
             }
-            Text("关闭后默认保留已有副本，直至会话过期。勾选清除并保存才会提前移除。单个文件上限 \(FileSyncOptions.limitDescription)，敏感文件仍需你确认。")
+            Text("关闭后默认保留已有副本。勾选清除并保存才会提前移除。单个文件上限 \(FileSyncOptions.limitDescription)，敏感文件仍需你确认。")
                 .setupNote()
         }.toggleStyle(.switch)
     }
@@ -305,6 +318,7 @@ struct ExclusionEditor: View {
                             Spacer()
                             Button("恢复归档") { remove(at: index) }
                                 .buttonStyle(.link).help("下次起符合范围的记录可能补入，已保存的记录不受影响")
+                                .accessibilityLabel("恢复归档，\(path)")
                         }
                     }
                 }
@@ -317,7 +331,8 @@ struct ExclusionEditor: View {
                 .onChange(of: text) { _ in validate() }
                 .onAppear { validate() }
             if let error {
-                Label(error, systemImage: "exclamationmark.triangle").setupNote().foregroundStyle(Color.red)
+                Label(error, systemImage: "exclamationmark.triangle").font(.system(size: 13))
+                    .foregroundStyle(WS.attention).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -423,21 +438,34 @@ struct PreferencesView: View {
         model.preferences = false
     }
 
-    // What this Mac does in each mode. The sheet shows no archive button, so the manual line names where
-    // the action lives (the popover) instead of quoting a button the user cannot see here.
+    // Name both manual entry points, including the explicit one-off action in this sheet.
     static func modeNote(browseOnly: Bool, automatic: Bool) -> String {
         if browseOnly { return "只查看和下载资料库内容，不会加入这台 Mac 的对话。" }
         if automatic { return "打开应用、发现新记录或重新连接时自动归档，运行期间每 5 分钟再检查一次。" }
-        return "只有你点浮窗里的立即归档时，才会加入这台 Mac 的对话。"
+        return "手动归档可点浮窗里的立即归档，或在这里选择「保存并归档一次」。"
     }
 
     private var changed: Bool { archiveChanged || previewChanged || followChanged || model.savedAppearance != model.appearance }
 
+    private enum Section: String, CaseIterable {
+        case reading = "阅读与续聊", library = "资料库", range = "范围与清理", files = "文件与排除"
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
+        ScrollViewReader { proxy in content(proxy) }
+    }
+
+    private func content(_ proxy: ScrollViewProxy) -> some View {
+        let cleanup = FileSyncToggles.cleanupScope(archive.value)
+        return VStack(spacing: 0) {
             HStack {
-                Text("归档设置").font(.system(size: 20, weight: .semibold))
+                Text("归档设置").font(.system(size: 20, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
+                Menu("跳转到…") {
+                    ForEach(Section.allCases, id: \.self) { section in
+                        Button(section.rawValue) { proxy.scrollTo(section, anchor: .top) }
+                    }
+                }.fixedSize().menuStyle(.borderlessButton)
                 Button("AI 记忆互通…") { memoryPresented = true }.buttonStyle(.link)
             }.padding(.horizontal, 24).padding(.vertical, 16)
                 .sheet(isPresented: $memoryPresented) { MemorySheet(access: model.memory) }
@@ -452,7 +480,7 @@ struct PreferencesView: View {
                                 Text(choice.label).tag(choice)
                             }
                         }.labelsHidden().pickerStyle(.segmented).controlSize(.large).frame(width: 320)
-                    }
+                    }.id(Section.reading)
                     Rectangle().fill(WS.line).frame(height: 1)
                     VStack(alignment: .leading, spacing: 8) {
                         Toggle(isOn: $showPreview) {
@@ -477,6 +505,7 @@ struct PreferencesView: View {
                     if model.busy { Text("归档期间可切换外观，其他设置将在归档结束后开放。").setupNote() }
                     Group {
                         VStack(alignment: .leading, spacing: 12) {
+                            Text("资料库与设备").setupHeading()
                             if let root = model.root { LibraryPath(url: root) }
                             if model.root != nil {
                                 HStack(spacing: 8) {
@@ -500,9 +529,9 @@ struct PreferencesView: View {
                                     .labelsHidden().textFieldStyle(.roundedBorder).controlSize(.large)
                             }
                             Text("下次归档后，打开这个资料库的其他 Mac 也能看到此名称。").setupNote()
-                        }
+                        }.id(Section.library)
                         Rectangle().fill(WS.line).frame(height: 1)
-                        RangeField(draft: $archive.value)
+                        RangeField(draft: $archive.value).id(Section.range)
                         if model.settings.rollingRetention != true &&
                            archive.value.historyRange == model.settings.historyRange {
                             Toggle("启用滚动清理（修改期限时自动启用）", isOn: Binding(
@@ -511,6 +540,7 @@ struct PreferencesView: View {
                         }
                         Rectangle().fill(WS.line).frame(height: 1)
                         VStack(alignment: .leading, spacing: 12) {
+                            Text("附件与文件副本").setupHeading().id(Section.files)
                             Toggle(isOn: $archive.value.includeAttachments) {
                                 Text("归档可安全读取的附件").frame(maxWidth: .infinity, alignment: .leading)
                             }
@@ -524,13 +554,25 @@ struct PreferencesView: View {
                         }.toggleStyle(.switch)
                         Rectangle().fill(WS.line).frame(height: 1)
                         ExclusionEditor(text: $exclusions, invalid: $invalidExclusions, error: $excludeError)
+                            .id("exclusions")
                         Text("默认跳过原端已删除的会话。设置、进度和搜索索引仅存于本机。iCloud 传输由系统安排。").setupNote()
                     }.disabled(model.busy)
                 }.padding(.horizontal, 24).padding(.vertical, 16)
             }
             Rectangle().fill(WS.line).frame(height: 1)
+            if exclusionsInvalid || !cleanup.isEmpty {
+                HStack {
+                    Label(exclusionsInvalid ? "请修正排除项目中的路径" : "已选择清除本机归档的\(cleanup)副本", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(WS.attention)
+                    Spacer()
+                    Button("查看") {
+                        if exclusionsInvalid { proxy.scrollTo("exclusions", anchor: .bottom) }
+                        else { proxy.scrollTo(Section.files, anchor: .top) }
+                    }.buttonStyle(.link)
+                }.font(.system(size: 13)).padding(.horizontal, 24).padding(.top, 10)
+            }
             if let saveError {
-                Label(saveError, systemImage: "exclamationmark.triangle").setupNote().foregroundStyle(Color.red)
+                Label(saveError, systemImage: "exclamationmark.triangle").font(.system(size: 13)).foregroundStyle(WS.attention)
                     .help(saveError).padding(.horizontal, 24).padding(.top, 12)
             }
             HStack(spacing: 12) {

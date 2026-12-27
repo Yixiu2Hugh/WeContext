@@ -25,6 +25,7 @@ struct Pointer: Codable {
 }
 
 enum StorageError: String, LocalizedError {
+    case libraryChanged = "资料库身份已变化、暂时无法核对或授权已撤销，已停止写入。请核对资料库后重新确认。"
     case unavailable = "尚未下载完整版本，或文件校验失败。请下载后重试。"
     case conflict = "本机上次写入的版本尚未完整到达，已保留原档案。"
     /// The folder the cursor names, or the one this source's key files it under, holds an
@@ -58,22 +59,29 @@ struct ArchiveBusy: Error {}
 /// The library's write lock: the one file `.staging/retention.lock`, held with `flock` while a
 /// version is moved into a session folder and while the cleanup moves archive content out of
 /// one or deletes it. It holds on this Mac only; every Mac locks the copy of its own library.
-/// A volume that does not give the lock is used without it, as releases before 1.5.6 did.
+/// Never modify the shared journal without successfully acquiring the lock.
 final class CommitLock {
     private var fd: Int32
 
     /// nil when another holder did not let go within a second.
-    static func take(_ url: URL) throws -> CommitLock? {
-        try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let fd = open(url.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    static func take(_ url: URL, using access: LibraryAuthorization? = nil) throws -> CommitLock? {
+        let writes = access ?? LibraryAuthorization(root: url.deletingLastPathComponent().deletingLastPathComponent())
+        let fd = try writes.openLock(url)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         var waited = 0
         while true {
-            if flock(fd, LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK { break }
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { break }
+            if errno == EINTR { continue }
+            guard errno == EWOULDBLOCK else {
+                let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                close(fd)
+                throw error
+            }
             guard waited < 1_000_000 else { close(fd); return nil }
             usleep(10_000)
             waited += 10_000
         }
+        guard writes.valid else { close(fd); throw StorageError.libraryChanged }
         return CommitLock(fd: fd)
     }
 
@@ -106,7 +114,7 @@ struct ArchiveJournal {
     /// write: nothing is moved.
     var open: (CommitRecord) throws -> Void
     /// Once the pointer names the version.
-    var close: (CommitRecord) -> Void
+    var close: (CommitRecord) throws -> Void
     static let none = ArchiveJournal(open: { _ in }, close: { _ in })
 }
 
@@ -148,6 +156,16 @@ struct ArchiveWriter {
     let home: URL
     let approvals: Set<String>
 
+    init(layout: LibraryLayout, device: DeviceIdentity, home: URL, approvals: Set<String>) {
+        // A reader's layout can predate first creation. Only a writer created
+        // afterwards may bind it, and never over a previously observed stamp.
+        self.layout = layout.writes.stamp == nil && LibraryLayout.stamp(root: layout.root) != nil
+            ? LibraryLayout(root: layout.root) : layout
+        self.device = device
+        self.home = home
+        self.approvals = approvals
+    }
+
     func register() throws {
         let root = layout.root
         let protected = [".workbuddy", ".codex"].map { home.appendingPathComponent($0) } + ImporterKit.doubaoRoots(home: home)
@@ -155,13 +173,14 @@ struct ArchiveWriter {
             let path = source.resolvingSymlinksInPath().path
             if root.path == path || root.path.hasPrefix(path + "/") { throw StorageError.unsafe }
         }
+        try layout.writes.registerRoot(root)
         let record = try checked(layout.deviceRecordFile(deviceID: device.id), under: root)
-        try files.createDirectory(at: record.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try layout.writes.makeDirectory(record.deletingLastPathComponent())
         let old = try? decode(DeviceRecord.self, Data(contentsOf: record))
         if old?.name != device.name {
             let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
             let value = DeviceRecord(id: device.id, name: Redactor.redact(device.name).text, firstSeenAt: old?.firstSeenAt ?? Date(), lastWriteAt: Date(), appVersion: version)
-            try json(value).write(to: record, options: .atomic)
+            try layout.writes.write(json(value), to: record)
         }
     }
 
@@ -215,7 +234,7 @@ struct ArchiveWriter {
                 ["txt","md","csv"].contains((item.name as NSString).pathExtension.lowercased()) { ext = "txt" }
         else { file.availability = .sensitivePending; return file }
         let filename = SHA256Hex.hash(data: data) + "." + ext
-        try data.write(to: destination.appendingPathComponent(filename))
+        try layout.writes.write(data, to: destination.appendingPathComponent(filename))
         file.archivedRelativePath = filename
         file.availability = .archived
         return file
@@ -225,17 +244,19 @@ struct ArchiveWriter {
     /// does); otherwise the write takes it for itself.
     func write(_ input: ArchivedSession, folder: URL, prior: LoadedSession?, readableChanges: Set<String> = [],
                holding: CommitLock? = nil, journal: ArchiveJournal? = nil) throws -> LoadedSession {
+        try layout.writes.verify()
         let folder = try checked(folder, under: layout.root)
         let versions = try checked(folder.appendingPathComponent("versions"), under: layout.root)
         let pointer = try checked(folder.appendingPathComponent("current.json"), under: layout.root)
         let stage = try checked(layout.stagingDirectory.appendingPathComponent(device.id + "/" + UUID().uuidString), under: layout.root)
-        defer { try? files.removeItem(at: stage) }
+        var staged = true
+        defer { if staged { try? layout.writes.discardStage(stage) } }
         let attachmentRoot = stage.appendingPathComponent("attachments")
-        try files.createDirectory(at: attachmentRoot, withIntermediateDirectories: true)
+        try layout.writes.makeDirectory(attachmentRoot)
         let fileRoot = stage.appendingPathComponent("files")
-        try files.createDirectory(at: fileRoot, withIntermediateDirectories: true)
+        try layout.writes.makeDirectory(fileRoot)
         // Retained files are copied only from the previous manifest.
-        let reused = FileMaterializer(prior: prior, root: fileRoot, attachments: attachmentRoot)
+        let reused = FileMaterializer(prior: prior, root: fileRoot, attachments: attachmentRoot, writes: layout.writes)
         var session = input
         for index in session.messages.indices {
             session.messages[index].attachments = try session.messages[index].attachments.map { item in
@@ -273,11 +294,14 @@ struct ArchiveWriter {
             session.fileChanges[index].artifactStatus = result.status
         }
         if let prior, prior.session == session { return prior }
-        let own = try holding == nil ? CommitLock.take(try checked(layout.stagingDirectory.appendingPathComponent("retention.lock"), under: layout.root)) : nil
+        let own = try holding == nil ? CommitLock.take(try checked(layout.stagingDirectory.appendingPathComponent("retention.lock"), under: layout.root), using: layout.writes) : nil
         guard holding != nil || own != nil else { throw ArchiveBusy() }
         defer { own?.release() }
-        try files.createDirectory(at: versions, withIntermediateDirectories: true)
-        let existing = try files.contentsOfDirectory(atPath: versions.path).compactMap(Int.init)
+        // Do not leave an empty session if a staged write is cancelled.
+        // move creates the destination parents only after the journal opens.
+        let existing: [Int]
+        do { existing = try files.contentsOfDirectory(atPath: versions.path).compactMap(Int.init) }
+        catch CocoaError.fileReadNoSuchFile { existing = [] }
         let latest = existing.max() ?? 0
         guard latest >= 0, latest < 99999999 else { throw StorageError.conflict }
         // A version directory above the pointer that no write of this Mac accounts for is
@@ -302,10 +326,10 @@ struct ArchiveWriter {
             }
         }
         let target = versions.appendingPathComponent(String(format: "%08d", version))
-        try SessionRenderer.write(session, to: stage)
+        try SessionRenderer.write(session, to: stage, using: layout.writes)
         let events = stage.appendingPathComponent("events")
-        try files.createDirectory(at: events, withIntermediateDirectories: true)
-        try json(session).write(to: events.appendingPathComponent("session.json"))
+        try layout.writes.makeDirectory(events)
+        try layout.writes.write(json(session), to: events.appendingPathComponent("session.json"))
         var hashes = [String:String]()
         let names = ["conversation.md", "HANDOFF.md", "events/session.json"]
             + (try files.contentsOfDirectory(atPath: attachmentRoot.path)).map { "attachments/" + $0 }
@@ -317,14 +341,16 @@ struct ArchiveWriter {
                                 preview: String((session.messages.last?.text ?? "").prefix(120)), project: session.originProjectPath, model: session.model,
                                 lastMessageAt: session.lastMessageAt, version: version, messageCount: session.messages.count, files: hashes)
         let payload = try json(manifest)
-        try payload.write(to: stage.appendingPathComponent("manifest.json"))
+        try layout.writes.write(payload, to: stage.appendingPathComponent("manifest.json"))
         let digest = SHA256Hex.hash(data: payload)
         let record = CommitRecord(agent: session.source, folder: folder.lastPathComponent, version: version, digest: digest,
                                   base: try? Data(contentsOf: pointer))
+        try layout.writes.verify()
         try journal?.open(record)
-        try files.moveItem(at: stage, to: target)
-        try json(Pointer(version: version, digest: digest, title: session.title)).write(to: pointer, options: .atomic)
-        journal?.close(record)
+        try layout.writes.move(stage, to: target)
+        staged = false
+        try layout.writes.write(json(Pointer(version: version, digest: digest, title: session.title)), to: pointer)
+        try journal?.close(record)
         return LoadedSession(session: session, directory: target, version: version, fallback: false, verifiedFiles: hashes)
     }
 
@@ -349,11 +375,15 @@ struct ArchiveWriter {
         var open = [CommitRecord](), committed = [CommitRecord]()
         let reader = ArchiveReader(layout: layout)
         for record in records {
+            guard layout.writes.valid else { return (records, []) }
             guard let folder = try? checked(layout.sessionDirectory(deviceID: device.id, deviceName: "", agent: record.agent, folderName: record.folder), under: layout.root) else {
                 open.append(record); continue
             }
             let directory = folder.appendingPathComponent(String(format: "versions/%08d", record.version), isDirectory: true)
-            guard files.fileExists(atPath: directory.path) else { continue }
+            guard files.fileExists(atPath: directory.path) else {
+                if !reader.confirmedMissing(directory) { open.append(record) }
+                continue
+            }
             let payload: Data
             do { payload = try reader.read(directory.appendingPathComponent("manifest.json")) }
             catch {
@@ -383,7 +413,7 @@ struct ArchiveWriter {
                     // Only over the pointer the record began from, and the record closes only
                     // once the pointer is written: a write that fails leaves things as they were.
                     let due = try? json(Pointer(version: record.version, digest: record.digest, title: manifest.title))
-                    if let due, (try? due.write(to: pointer, options: .atomic)) != nil { committed.append(record) } else { open.append(record) }
+                    if let due, (try? layout.writes.write(due, to: pointer)) != nil { committed.append(record) } else { open.append(record) }
                 } else if head?.version == record.version, head?.digest == record.digest {
                     committed.append(record)
                 } else if head == nil {
@@ -412,6 +442,7 @@ struct FileMaterializer {
     let prior: LoadedSession?
     let root: URL
     let attachments: URL
+    let writes: LibraryAuthorization
 
     static let textExtensions: Set<String> = ["txt", "md", "csv", "json", "html", "js", "ts", "swift", "py", "css", "xml", "yml", "yaml", "log", "svg"]
     /// Packages and scripts are never offered as an openable artifact, whatever their bytes look like.
@@ -527,7 +558,7 @@ struct FileMaterializer {
     private func write(_ data: Data, named name: String, in directory: URL) throws {
         let url = directory.appendingPathComponent(name)
         if files.fileExists(atPath: url.path) { return }
-        try data.write(to: url, options: .atomic)
+        try writes.write(data, to: url)
     }
 
     enum Outcome { case bytes(Data), missing, tooLarge, blocked }

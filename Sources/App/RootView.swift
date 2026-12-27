@@ -34,10 +34,17 @@ private struct LibraryButton: ButtonStyle {
         let pressed: Bool
         let hover: Color
         @State private var inside = false
+        @Environment(\.accessibilityDifferentiateWithoutColor) private var distinguish
+        @Environment(\.colorSchemeContrast) private var contrast
         var body: some View {
             content.contentShape(Rectangle())
                 .background(pressed ? WS.blue.opacity(0.2) : active ? WS.selection : inside ? hover : Color.clear,
                             in: RoundedRectangle(cornerRadius: 8))
+                .overlay {
+                    if active && (distinguish || contrast == .increased) {
+                        RoundedRectangle(cornerRadius: 8).strokeBorder(WS.blue, lineWidth: 1.5)
+                    }
+                }
                 .onHover { inside = $0 }
         }
     }
@@ -50,13 +57,20 @@ struct LibraryView: View {
     @FocusState private var finding: Bool
     @FocusState private var archiveFocused: Bool
     @State private var listFocus = UUID()
+    @State private var listFocused = false
+    @State private var previousSidebar: Bool?
     // Reading preference only: toggling it re-renders the list and never touches scanning or the index.
     @AppStorage(SessionPreviewVisibility.key) private var showPreview = false
     private var filtered: Bool { model.days != 0 || !model.project.isEmpty }
     private var warning: Bool { model.offline || model.cloudReport?.errors.isEmpty == false || model.progress.phase == .failed || !model.hint.isEmpty || !model.progress.failedSessions.isEmpty }
     private var state: String {
         if model.offline { return "资料库离线" }
-        if model.busy { return model.progress.phase == .paused ? "归档已暂停" : "正在归档" }
+        if model.busy {
+            if model.progress.phase == .paused { return "归档已暂停" }
+            return model.progress.phase == .scanning ? "扫描中" : "正在归档"
+        }
+        if model.preparingLibrary { return "正在检查" }
+        if model.pendingExplicitRequestVisible { return "已安排补扫" }
         if model.progress.phase == .failed { return "归档失败" }
         if warning { return "需要处理" }
         if model.progress.phase == .cancelled { return "归档已停止" }
@@ -67,24 +81,52 @@ struct LibraryView: View {
             if report.pendingUploads > 0 { return "待上传 " + String(report.pendingUploads) }
         }
         if model.browseOnly { return "仅浏览" }
+        if model.shownCleanup { return "维护已结束" }
         return model.progress.finishedAt == nil ? "同步与归档" : "归档已结束"
+    }
+
+    // At half screen, sources and sessions share the leading column. The reader
+    // stays mounted, so switching sources doesn't destroy its scroll position.
+    private func adapt(to compact: Bool) {
+        if compact {
+            guard previousSidebar == nil else { return }
+            previousSidebar = model.sidebarHidden
+            model.sidebarHidden = true
+        } else if let previousSidebar {
+            model.sidebarHidden = previousSidebar
+            self.previousSidebar = nil
+        }
     }
 
     var body: some View {
         GeometryReader { size in
-            let layout = widths.layout(size.size.width, hidden: model.sidebarHidden)
+            let compact = size.size.width < LibrarySplit.threeColumnWidth
+            let layout = widths.layout(size.size.width, hidden: compact || model.sidebarHidden)
             HStack(spacing: 0) {
-                if !model.sidebarHidden {
+                if !layout.hidden {
                     sidebar(width: layout.devices).frame(width: layout.devices).background(WS.sidebar)
                     WS.line.frame(width: 1)
                 }
-                VStack(spacing: 0) {
-                    header
-                    results
+                Group {
+                    if compact && !model.sidebarHidden {
+                        sidebar(width: layout.sessions).background(WS.sidebar)
+                            .onExitCommand { if !status { model.sidebarHidden = true } }
+                    } else {
+                        VStack(spacing: 0) {
+                            header
+                            results
+                        }
+                    }
                 }.frame(width: layout.sessions)
                 WS.line.frame(width: 1)
-                DetailView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                if model.groups.isEmpty && model.selected == nil {
+                    emptyState.background(WS.canvas)
+                } else {
+                    DetailView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
+            .onAppear { adapt(to: compact) }
+            .onChange(of: compact, perform: adapt)
             .overlay(alignment: .leading) {
                 if !layout.hidden {
                     ColumnHandle(edge: .left, layout: layout, widths: $widths)
@@ -92,8 +134,10 @@ struct LibraryView: View {
                 }
             }
             .overlay(alignment: .leading) {
-                ColumnHandle(edge: .right, layout: layout, widths: $widths)
-                    .frame(width: 11).offset(x: layout.devices + layout.sessions + (layout.hidden ? 0 : 1) - 5)
+                if layout.maxSessions > 250 {
+                    ColumnHandle(edge: .right, layout: layout, widths: $widths)
+                        .frame(width: 11).offset(x: layout.devices + layout.sessions + (layout.hidden ? 0 : 1) - 5)
+                }
             }
         }
         .overlayPreferenceValue(ArchiveAnchor.self) { anchor in
@@ -126,9 +170,26 @@ struct LibraryView: View {
         .onChange(of: model.preferences) { if $0 { status = false } }
         .onChange(of: model.memoryPresented) { if $0 { status = false } }
         .foregroundStyle(WS.ink)
-        .onChange(of: model.focusSearch) { _ in finding = true }
+        .onChange(of: model.focusSearch) { _ in
+            status = false
+            if previousSidebar != nil { model.sidebarHidden = true }
+            finding = true
+        }
         .onChange(of: model.keyword) { _ in model.search() }
-        .onChange(of: warning) { if $0 { model.sidebarHidden = false } }
+        .onChange(of: warning) { if $0 && previousSidebar == nil { model.sidebarHidden = false } }
+    }
+
+    @ViewBuilder private var deviceNotice: some View {
+        if model.indexed && !model.offline && !model.summaries.isEmpty &&
+            (model.deviceListIncomplete || !model.cachedDeviceIDs.isEmpty) {
+            HStack(spacing: 6) {
+                Label("部分设备信息暂缺", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(WS.attention).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button("重试") { model.refresh() }.buttonStyle(.link).foregroundStyle(WS.blue).fixedSize()
+                    .accessibilityLabel("重新读取设备列表")
+            }.font(.system(size: 12)).padding(.vertical, 4)
+        }
     }
 
     private func sidebar(width: CGFloat) -> some View {
@@ -138,6 +199,10 @@ struct LibraryView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 Text(productName).font(.system(size: 16, weight: .semibold)).lineLimit(1)
                 Spacer(minLength: 0)
+                if previousSidebar != nil {
+                    Button("返回会话") { model.sidebarHidden = true }
+                        .buttonStyle(.link).fixedSize().help("返回会话  ⌃⌘S")
+                }
             }
             .padding(.horizontal, width < 200 ? 12 : 16)
             // Only the leading column needs clearance below the native window buttons.
@@ -145,14 +210,14 @@ struct LibraryView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     source("", "全部会话", "tray.full", model.summaries.count)
+                    deviceNotice
                     ForEach([true,false], id: \.self) { local in
                         let devices = model.devices.filter { ($0.id == model.device.id) == local }
                         if !devices.isEmpty {
                             Text(local ? "本机" : "其他设备").font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(WS.muted).padding(.leading, 12).padding(.top, 20)
                             ForEach(devices) { device in
-                                let duplicate = model.devices.filter { $0.name == device.name }.count > 1
-                                source(device.id, duplicate ? device.name + " · " + device.id.suffix(5) : device.name,
+                                source(device.id, SearchScope.deviceLabel(device, in: model),
                                        "desktopcomputer", model.counts[device.id, default: 0])
                                 ForEach(model.archivedAgents(on: device.id), id: \.self) { agent in
                                     let key = device.id + agent.rawValue
@@ -172,16 +237,17 @@ struct LibraryView: View {
                 Button { status.toggle() } label: {
                     HStack(spacing: 8) {
                         Image(systemName: warning ? "exclamationmark.triangle" : "arrow.triangle.2.circlepath")
-                            .foregroundStyle(warning ? Color.orange : WS.blue)
+                            .foregroundStyle(warning ? WS.attention : WS.blue)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(state).font(.system(size: 13))
-                            Text(model.lastCheck.map { "检查 " + $0.formatted(date: .omitted, time: .shortened) } ?? "尚未检查")
-                                .font(.system(size: 12)).foregroundStyle(WS.muted).lineLimit(1)
+                            Text(statusDetail)
+                                .font(.system(size: 12)).monospacedDigit().foregroundStyle(WS.muted).lineLimit(1)
                         }
                         Spacer(minLength: 0)
                         Image(systemName: "chevron.up").font(.caption).foregroundStyle(WS.muted)
                     }.padding(.horizontal, 8).frame(minHeight: 44).contentShape(Rectangle())
                 }.anchorPreference(key: ArchiveAnchor.self, value: .bounds) { $0 }
+                    .accessibilityLabel("同步与归档，\(state)，\(statusDetail)")
                     .help("查看同步状态、手动同步和诊断")
                 Button { model.preferences = true } label: {
                     Image(systemName: "gearshape").frame(width: 36, height: 44).contentShape(Rectangle())
@@ -190,11 +256,22 @@ struct LibraryView: View {
         }
     }
 
+    private var statusDetail: String {
+        if model.busy, model.progress.totalSessions > 0 {
+            return "\(model.progress.completedSessions) / \(model.progress.totalSessions)"
+        }
+        if model.offline { return "查看详情" }
+        return model.lastCheck.map { "检查 " + $0.formatted(date: .omitted, time: .shortened) } ?? "尚未检查"
+    }
+
     private func source(_ id: String, _ title: String, _ symbol: String, _ total: Int, agent: AgentKind? = nil) -> some View {
         let child = agent != nil
         let active = id == model.filter
         let compact = total >= 10000
-        return Button { if !active { model.changeFilter(id) } } label: {
+        return Button {
+            if !active { model.changeFilter(id) }
+            if previousSidebar != nil { model.sidebarHidden = true }
+        } label: {
             HStack(spacing: child || compact ? 4 : 8) {
                 if let agent { AgentIcon(agent: agent) } else { Image(systemName: symbol).frame(width: 18) }
                 Text(title).lineLimit(1).minimumScaleFactor(child ? 0.88 : 0.85).truncationMode(.middle)
@@ -205,25 +282,38 @@ struct LibraryView: View {
                 .foregroundStyle(active ? WS.blue : child ? WS.muted : WS.ink)
                 .padding(.leading, child ? 18 : (compact ? 6 : 12)).padding(.trailing, child || compact ? 4 : 12).frame(height: child ? 32 : 36)
         }.buttonStyle(LibraryButton(selected: active, hover: WS.line)).help(title)
+            .accessibilityLabel("\(title)，\(total) 段会话")
             .accessibilityAddTraits(active ? .isSelected : [])
     }
 
-    private func reset() {
-        model.days = 0
-        model.project = ""
-        model.keyword = ""
+    private func removeFilter(_ title: String, symbol: String, lines: Int = 1, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                Text(verbatim: title).lineLimit(lines).truncationMode(.middle).multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                Image(systemName: "xmark.circle.fill")
+            }.foregroundStyle(WS.blue).frame(minHeight: 22).contentShape(Rectangle())
+        }.buttonStyle(.plain).help("移除筛选 · \(title)").accessibilityLabel("移除筛选，\(title)")
     }
 
     private var header: some View {
-        VStack(spacing: 12) {
+        let count = model.groups.reduce(0) { $0 + $1.1.count }
+        let scope = SearchScope(model)
+        let showStatus = model.sidebarHidden && (warning || model.busy || model.pendingExplicitRequestVisible)
+        return VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Button { model.sidebarHidden.toggle() } label: {
-                    Image(systemName: "sidebar.left").font(.system(size: 16)).foregroundStyle(warning ? Color.orange : WS.muted)
+                    Image(systemName: "sidebar.left").font(.system(size: 16)).foregroundStyle(WS.muted)
+                        .frame(width: 26, height: 26).contentShape(Rectangle())
                 }.buttonStyle(.plain)
-                    .help(model.sidebarHidden ? "显示侧栏" : "收起侧栏")
-                Text(model.keyword.isEmpty ? "会话" : "搜索结果").font(.system(size: 19, weight: .semibold))
-                Text(String(model.groups.reduce(0) { $0 + $1.1.count })).foregroundStyle(WS.muted).monospacedDigit()
-                Spacer()
+                    .accessibilityLabel(model.sidebarHidden ? "显示侧栏" : "收起侧栏")
+                    .help((model.sidebarHidden ? "显示侧栏" : "收起侧栏") + "  ⌃⌘S")
+                Text(model.keyword.isEmpty ? "会话" : "搜索结果").font(.system(size: 18, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text(String(count)).foregroundStyle(WS.muted).monospacedDigit().lineLimit(1)
+                    .accessibilityLabel("\(count) 段会话")
+                Spacer(minLength: 0)
                 Menu {
                     Picker("项目", selection: $model.project) {
                         Text("所有项目").tag("")
@@ -234,48 +324,75 @@ struct LibraryView: View {
                         ForEach([7,30,90], id: \.self) { day in Text("近 \(day) 天").tag(day) }
                     }
                 } label: {
-                    Image(systemName: filtered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                        .font(.system(size: 18)).foregroundStyle(filtered ? WS.blue : WS.muted)
+                    Label("筛选", systemImage: filtered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        .foregroundStyle(filtered ? WS.blue : WS.muted).frame(minHeight: 26)
                 }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("按项目和日期筛选")
+                    .accessibilityLabel("按项目和日期筛选")
             }
             HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(WS.muted)
-                TextField("搜索标题、正文或文件名", text: $model.keyword)
+                Image(systemName: "magnifyingglass").foregroundStyle(WS.muted).accessibilityHidden(true)
+                TextField("搜索会话", text: $model.keyword, prompt: Text("标题、正文或文件名").foregroundColor(WS.muted))
                     .textFieldStyle(.plain).focused($finding)
+                    .accessibilityLabel("搜索标题、正文或文件名")
+                    .help("⌘F 搜索，回车进入结果，↑↓ 切换会话，Esc 清除搜索")
                     .onExitCommand { if model.keyword.isEmpty { finding = false } else { model.keyword = "" } }
-                    .onSubmit { if let first = model.groups.first?.1.first { model.select(first); finding = false; listFocus = UUID() } }
+                    .onSubmit {
+                        guard let first = model.groups.first?.1.first else { return }
+                        if model.selected?.id != first.id || (!model.opening && model.loaded == nil) { model.select(first) }
+                        finding = false
+                        listFocus = UUID()
+                    }
                 if model.keyword.isEmpty {
-                    Button("⌘F") { finding = true }.foregroundStyle(WS.muted)
+                    Button("⌘F") { finding = true }.foregroundStyle(WS.muted).accessibilityLabel("聚焦搜索框")
                 } else {
-                    Button { model.keyword = ""; finding = true } label: { Image(systemName: "xmark.circle.fill") }.help("清除搜索")
+                    Button { model.keyword = ""; finding = true } label: {
+                        Image(systemName: "xmark.circle.fill").frame(width: 22, height: 24).contentShape(Rectangle())
+                    }.help("清除搜索  Esc").accessibilityLabel("清除搜索")
                 }
             }.buttonStyle(.plain).padding(.horizontal, 10).frame(height: 34)
                 .background(WS.surface, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(finding ? WS.blue : .clear))
-            if filtered {
-                Button {
-                    model.days = 0
-                    model.project = ""
-                } label: {
-                    HStack {
-                        Text([model.project, model.days > 0 ? "近 \(model.days) 天" : ""].filter { !$0.isEmpty }.joined(separator: " · "))
-                            .lineLimit(1).truncationMode(.middle)
-                        Spacer()
-                        Image(systemName: "xmark")
-                    }.foregroundStyle(WS.blue)
-                }.buttonStyle(.plain).help("清除筛选")
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(finding ? WS.blue : .clear, lineWidth: 2))
+            if showStatus {
+                Button { model.sidebarHidden = false } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: warning ? "exclamationmark.triangle" : "arrow.triangle.2.circlepath")
+                        Text(state)
+                        if model.busy { Text(statusDetail).monospacedDigit() }
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                    }.foregroundStyle(warning ? WS.attention : WS.blue)
+                        .frame(minHeight: 22).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("显示侧栏，查看同步与归档状态")
             }
-            if model.searching || !model.indexed || model.titleOnly || model.hits.count >= 1000 {
+            if model.sidebarHidden { deviceNotice }
+            if let source = scope.source, model.sidebarHidden || !model.keyword.isEmpty || count == 0 {
+                removeFilter(source, symbol: "desktopcomputer", lines: 2) { model.changeFilter("") }
+            }
+            if filtered {
+                removeFilter(scope.criteria, symbol: "line.3.horizontal.decrease") { scope.clearCriteria(model) }
+            }
+            if (count > 0 && (model.searching || !model.indexed)) || model.titleOnly || model.hits.count >= 1000 {
                 Text(model.searching ? "正在搜索…" : !model.indexed ? "后台更新索引中" : model.titleOnly ? "索引不可用，仅搜索标题" : "正文仅显示前 1,000 条命中")
                     .font(.system(size: 12)).foregroundStyle(WS.muted)
             }
-        }.padding(.horizontal, 20).padding(.top, model.sidebarHidden ? 36 : 20).padding(.bottom, 8)
+        }.padding(.horizontal, 16).padding(.top, model.sidebarHidden ? 36 : 16).padding(.bottom, 6)
     }
 
     @ViewBuilder private var results: some View {
         let groups = model.groups
         if groups.isEmpty {
-            emptyState
+            if model.selected != nil {
+                emptyState
+            } else {
+                VStack(spacing: 10) {
+                    Rectangle().fill(WS.line).frame(height: 1)
+                    if !model.summaries.isEmpty {
+                        Text("资料库共 \(model.summaries.count) 段会话")
+                            .font(.system(size: 12)).foregroundStyle(WS.muted)
+                    }
+                    Spacer(minLength: 0)
+                }.padding(.horizontal, 16)
+            }
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -288,13 +405,21 @@ struct LibraryView: View {
                                 Button { model.select(row); listFocus = UUID() } label: {
                                     SessionCell(row: row, snippet: model.byFolder[row.id]?.snippet, keyword: model.keyword,
                                                 active: active, showSummary: showPreview, showDevice: model.filter.isEmpty)
-                                }.buttonStyle(LibraryButton(selected: active)).accessibilityAddTraits(active ? .isSelected : [])
+                                }.buttonStyle(LibraryButton(selected: active))
+                                    .overlay {
+                                        if active && listFocused {
+                                            RoundedRectangle(cornerRadius: 8).strokeBorder(WS.blue, lineWidth: 2)
+                                                .allowsHitTesting(false)
+                                        }
+                                    }
+                                    .accessibilityAddTraits(active ? .isSelected : [])
                                     .id(row.id)
                             }
                         }
                     }.padding(.horizontal, 8).padding(.bottom, 16)
                 }
-                .background(SessionKeys(request: listFocus, move: model.stepSelection))
+                .background(SessionKeys(request: listFocus, move: model.stepSelection, focused: $listFocused))
+                .onDisappear { listFocused = false }
                 .onAppear { if let id = model.selected?.id { proxy.scrollTo(id) } }
                 .onChange(of: model.selected?.id) { id in if let id { proxy.scrollTo(id) } }
                 .onChange(of: model.filter) { _ in
@@ -305,20 +430,58 @@ struct LibraryView: View {
     }
 
     private var emptyState: some View {
-        EmptyStateView(state: EmptyState.resolve(model, filtered: filtered), model: model, reset: reset)
+        EmptyStateView(state: EmptyState.resolve(model, filtered: filtered), model: model)
+    }
+}
+
+struct SearchScope {
+    let source: String?
+    let criteria: String
+
+    @MainActor static func deviceLabel(_ device: DeviceRecord, in model: AppModel) -> String {
+        let duplicate = model.devices.contains { $0.id != device.id && $0.name == device.name }
+        let name = duplicate ? device.name + " · " + device.id.suffix(5) : device.name
+        return model.cachedDeviceIDs.contains(device.id) ? name + "（缓存）" : name
+    }
+
+    @MainActor init(_ model: AppModel) {
+        criteria = [model.project, model.days > 0 ? "近 \(model.days) 天" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        let key = model.filter
+        guard !key.isEmpty else { source = nil; return }
+        for device in model.devices {
+            let agent = AgentKind.allCases.first { key == device.id + $0.rawValue }
+            if key == device.id || agent != nil {
+                source = Self.deviceLabel(device, in: model) + (agent.map { " · " + $0.displayName } ?? "")
+                return
+            }
+        }
+        source = "已选来源"
+    }
+
+    @MainActor func clearCriteria(_ model: AppModel) {
+        if model.days != 0 { model.days = 0 }
+        if !model.project.isEmpty { model.project = "" }
+    }
+
+    @MainActor func broaden(_ model: AppModel) {
+        if source != nil { model.changeFilter("") }
+        else if !criteria.isEmpty { clearCriteria(model) }
+        else { model.keyword = "" }
     }
 }
 
 // One empty state per real situation, each with the single next step that is actually available.
 // A brand-new library, a Mac that only browses and a failed search used to share one bare tray icon.
 enum EmptyState: Equatable {
-    case loading, searching, noMatch, libraryEmpty, browseOnly, offline
+    case loading, searching, noMatch, libraryEmpty, browseOnly, offline, devicesUnavailable
 
     @MainActor
     static func resolve(_ model: AppModel, filtered: Bool) -> Self {
+        if model.offline && model.summaries.isEmpty { return .offline }
         if !model.indexed { return .loading }
+        if model.deviceListIncomplete && model.summaries.isEmpty { return .devicesUnavailable }
         if model.searching { return .searching }
-        if filtered || !model.keyword.isEmpty { return .noMatch }
+        if filtered || !model.keyword.isEmpty || !model.filter.isEmpty { return .noMatch }
         if model.offline { return .offline }
         // An empty library reads differently depending on whether this Mac adds to it. With rows present
         // but none visible, the sidebar filter is the reason, which is the same story as a failed search.
@@ -334,6 +497,7 @@ enum EmptyState: Equatable {
         case .libraryEmpty: return "资料库里还没有对话"
         case .browseOnly: return "资料库里还没有对话"
         case .offline: return "资料库暂时连不上"
+        case .devicesUnavailable: return "设备列表未能完整读取"
         }
     }
 
@@ -342,6 +506,7 @@ enum EmptyState: Equatable {
         case .loading, .searching: return "arrow.triangle.2.circlepath"
         case .noMatch: return "magnifyingglass"
         case .offline: return "icloud.slash"
+        case .devicesUnavailable: return "exclamationmark.triangle"
         case .libraryEmpty, .browseOnly: return "bubble.left.and.bubble.right"
         }
     }
@@ -350,15 +515,23 @@ enum EmptyState: Equatable {
     func message(_ model: AppModel) -> String {
         switch self {
         case .loading: return "第一次打开需要稍等片刻。"
+        case .devicesUnavailable: return "请检查资料库的访问权限，或等待设备信息同步后重试。"
         case .searching: return "正在搜索标题、正文和文件名。"
-        case .noMatch: return "换个关键词，或清除筛选再看。"
+        case .noMatch:
+            let scope = SearchScope(model)
+            if let source = scope.source { return "当前只看「\(source)」，可切换到全部来源。" }
+            if !scope.criteria.isEmpty { return "当前筛选为「\(scope.criteria)」。" }
+            return model.titleOnly ? "当前只能搜索标题，请换个关键词。" : "试试更短的关键词，或清除搜索。"
         case .libraryEmpty:
+            if model.busy { return model.progress.phase == .paused ? "归档已暂停。可在同步与归档中恢复。" : "这台 Mac 正在归档，完成的会话会陆续出现。" }
+            if model.stopped { return "本机归档已停止。已有记录会保留。" }
+            if model.progress.phase == .failed { return "上次归档失败。请在同步与归档中查看原因。" }
             return model.settings.autoScanOnLaunch
-                ? "这台 Mac 已开始自动归档，之后的对话会出现在这里。"
-                : "这台 Mac 目前是手动归档，只有你点下面的立即归档时，对话才会出现在这里。"
+                ? "这台 Mac 已开启自动归档。符合范围的对话会出现在这里。"
+                : "这台 Mac 使用手动归档。点下面的立即归档，加入符合范围的本机对话。"
         case .browseOnly:
             return "这台 Mac 目前只查看资料库。其他 Mac 归档的对话同步过来后会出现在这里，也可以改为由这台 Mac 归档。"
-        case .offline: return "请确认资料库文件夹可以访问，或 iCloud 已完成同步。"
+        case .offline: return "请先确认资料库文件夹可以访问。" + (model.canArchive && !model.stopped ? "重新连接后会尝试归档本机记录。" : "")
         }
     }
 }
@@ -366,7 +539,6 @@ enum EmptyState: Equatable {
 private struct EmptyStateView: View {
     let state: EmptyState
     let model: AppModel
-    let reset: () -> Void
 
     // Only calls that already exist, and none of them archives without the user's standing consent:
     // syncNow() stops at a library check when unauthorized, and scanAction() routes an unauthorized
@@ -374,11 +546,18 @@ private struct EmptyStateView: View {
     private var action: (title: String, run: () -> Void)? {
         switch state {
         case .loading, .searching: return nil
-        case .noMatch: return (title: "清除搜索和筛选", run: reset)
+        case .devicesUnavailable: return (title: "重新读取设备列表", run: model.refresh)
+        case .noMatch:
+            let scope = SearchScope(model)
+            let title = scope.source != nil ? "查看全部来源" : scope.criteria.isEmpty ? "清除搜索" : "清除筛选"
+            return (title: title, run: { scope.broaden(model) })
         case .offline: return (title: "重新连接", run: model.syncNow)
         // Manual mode has no automatic way forward, so the same one-off button the popover offers belongs here.
         case .libraryEmpty:
-            guard !model.settings.autoScanOnLaunch, !model.busy, !model.offline else { return nil }
+            guard !model.busy, !model.offline else { return nil }
+            if model.stopped { return (title: model.settings.autoScanOnLaunch ? "恢复自动归档" : "立即归档", run: model.scanAction) }
+            if model.progress.phase == .failed { return (title: "重试归档", run: model.scanAction) }
+            guard !model.settings.autoScanOnLaunch else { return nil }
             return (title: "立即归档", run: model.scanAction)
         // Routes to preview-and-confirm; it never starts archiving on its own.
         case .browseOnly:
@@ -389,9 +568,14 @@ private struct EmptyStateView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            Image(systemName: state.symbol).font(.system(size: 28)).padding(.bottom, 2).accessibilityHidden(true)
-            Text(state.title).font(.system(size: 15, weight: .medium)).foregroundStyle(WS.ink)
-            Text(state.message(model)).font(.system(size: 13)).multilineTextAlignment(.center).frame(maxWidth: 300)
+            if state == .loading || state == .searching {
+                ProgressView().controlSize(.small).accessibilityLabel(state.title)
+            } else {
+                Image(systemName: state.symbol).font(.system(size: 28)).foregroundStyle(WS.blue).accessibilityHidden(true)
+            }
+            Text(state.title).font(.system(size: 17, weight: .semibold)).foregroundStyle(WS.ink).accessibilityAddTraits(.isHeader)
+            Text(state.message(model)).font(.system(size: 13)).lineSpacing(3).multilineTextAlignment(.center)
+                .lineLimit(4).truncationMode(.middle).frame(maxWidth: 320)
             if let action {
                 Button(action.title, action: action.run).buttonStyle(.bordered).controlSize(.large).padding(.top, 6)
             }
@@ -402,11 +586,15 @@ private struct EmptyStateView: View {
 struct SessionKeys: NSViewRepresentable {
     let request: UUID
     let move: (Int) -> Void
+    var focused: Binding<Bool> = .constant(false)
 
     final class Responder: NSView {
         var request: UUID?
         var move: ((Int) -> Void)?
+        var updateFocus: ((Bool) -> Void)?
         override var acceptsFirstResponder: Bool { true }
+        override func becomeFirstResponder() -> Bool { updateFocus?(true); return true }
+        override func resignFirstResponder() -> Bool { updateFocus?(false); return true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func keyDown(with event: NSEvent) {
             guard event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
@@ -427,8 +615,22 @@ struct SessionKeys: NSViewRepresentable {
 
     func updateNSView(_ view: Responder, context: Context) {
         view.move = move
+        view.updateFocus = { [weak view] value in
+            DispatchQueue.main.async {
+                guard let view, let window = view.window, (window.firstResponder === view) == value else { return }
+                focused.wrappedValue = value
+            }
+        }
         defer { view.request = request }
-        if let last = view.request, last != request { view.window?.makeFirstResponder(view) }
+        guard let last = view.request, last != request, let window = view.window else { return }
+        // Finish the search field's end-editing transaction before transferring focus.
+        // A newer request or a click on another control takes precedence.
+        let previous = window.firstResponder
+        DispatchQueue.main.async { [weak view, weak previous] in
+            guard let view, view.request == request, let window = view.window,
+                  window.firstResponder === window || window.firstResponder === previous else { return }
+            window.makeFirstResponder(view)
+        }
     }
 }
 
@@ -462,7 +664,7 @@ private struct SessionCell: View {
             .joined(separator: " ")
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 AgentIcon(agent: row.agent, size: 18)
                     .accessibilityHidden(false).accessibilityLabel(row.agent.displayName)
@@ -478,15 +680,17 @@ private struct SessionCell: View {
             // Hidden means not built at all: no summary text, no search-hit snippet and no accessibility value.
             if showSummary, !summary.isEmpty {
                 highlighted(summary).font(.system(size: 13)).lineLimit(1).truncationMode(.tail).multilineTextAlignment(.leading)
+                    .padding(.leading, 26)
             }
             if showDevice || statusLabel != nil {
                 HStack(spacing: 6) {
                     if showDevice { Text(row.deviceName).truncationMode(.middle) }
                     Spacer(minLength: 0)
                     if let statusLabel { Text(statusLabel).fixedSize() }
-                }.lineLimit(1).font(.system(size: 12))
+                }.lineLimit(1).font(.system(size: 12)).padding(.leading, 26)
             }
-        }.foregroundStyle(WS.muted).padding(12).help(row.title)
+        }.foregroundStyle(WS.muted).padding(.horizontal, 10).padding(.vertical, 10).help(row.title)
+            .accessibilityElement(children: .combine)
     }
     private var summary: String { Self.snippetLine(snippet ?? row.preview) }
 }
@@ -585,6 +789,9 @@ struct ArchivePanel: View {
                 Text(model.range.title).foregroundStyle(WS.muted)
             }
             if model.browseOnly && !model.busy { Text("仅浏览 · 这台 Mac 只查看和下载资料库内容，不会加入本机对话。").foregroundStyle(WS.muted) }
+            if model.canArchive && !model.settings.autoScanOnLaunch && p.phase == .cancelled && !model.offline {
+                Text("当前为手动模式。恢复后只归档一次，自动补扫仍然关闭。").foregroundStyle(WS.muted)
+            }
             if model.pendingExplicitRequestVisible { Text("已安排一次本机补扫").foregroundStyle(WS.blue) }
             // Preparing is not archiving: it registers this Mac and repairs records, so it gets its own
             // line and no progress bar. A user who just picked a library sees what was actually done.
@@ -631,7 +838,13 @@ struct ArchivePanel: View {
                     Text(ArchivePanel.rescanNote).foregroundStyle(WS.muted)
                 }
             }
-            if !model.hint.isEmpty { Text(model.hint).lineLimit(4).help(model.hint) }
+            if !model.hint.isEmpty {
+                Label(model.hint, systemImage: "info.circle").fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if model.offline && model.canArchive && !model.stopped {
+                Text("重新连接后会尝试归档本机记录。").foregroundStyle(WS.muted)
+            }
             Divider()
             TransferDiagnostics()
                 }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
@@ -647,7 +860,7 @@ struct ArchivePanel: View {
                 HStack {
                     // Browse-only: checking is the only manual action and it never archives.
                     // Authorized and idle: one primary button already does it, so no look-alike second one.
-                    if model.browseOnly && !model.busy {
+                    if model.browseOnly && !model.busy && !model.offline {
                         Button("检查资料库") { dismiss(); model.syncNow() }
                             .help("只检查并请求下载资料库内容，不归档本机对话  ⌘R")
                     }
@@ -661,8 +874,8 @@ struct ArchivePanel: View {
                             dismiss()
                             if model.offline { model.syncNow() } else { model.scanAction() }
                         }.buttonStyle(.borderedProminent).tint(WS.action)
-                            .help(model.browseOnly ? "先预览本机来源，确认后才开始归档"
-                                  : model.settings.autoScanOnLaunch ? "检查资料库并归档本机新记录，不影响已有归档  ⌘R" : "按当前范围归档本库新记录，不影响已有归档  ⌘R")
+                            .help(model.offline ? "重新检查资料库连接  ⌘R" : model.browseOnly ? "先预览本机来源，确认后才开始归档"
+                                  : "按当前范围归档，并按已保存的规则清理")
                     }
                 }.padding(16)
             }.background(GeometryReader { bar in
@@ -733,20 +946,25 @@ private struct TransferDiagnostics: View {
                 else if let date = model.lastCheck { Text(date, style: .time).foregroundStyle(WS.muted) }
             }
             if let report = model.cloudReport {
-                stage("iCloud 上传", count(report,report.pendingUploads,"待上传"), "icloud.and.arrow.up")
-                stage("本机下载", count(report,report.pendingDownloads,"待下载"), "icloud.and.arrow.down")
+                if model.offline {
+                    Label("资料库离线，显示上次检查结果。", systemImage: "icloud.slash").foregroundStyle(WS.attention)
+                } else if report.isCloud != false {
+                    stage("iCloud 上传", count(report,report.pendingUploads,"待上传"), "icloud.and.arrow.up")
+                    stage("本机下载", count(report,report.pendingDownloads,"待下载"), "icloud.and.arrow.down")
+                }
                 if report.requestedDownloads > 0 {
                     Text("本轮已请求下载 \(report.requestedDownloads) 个文件，等待系统处理。")
                 }
                 if report.unknown > 0 { Text("\(report.unknown) 个文件状态未知，可能包含待下载文件。") }
                 if !report.errors.isEmpty {
-                    DisclosureGroup("检查发现异常") {
+                    DisclosureGroup("检查发现 \(report.errors.count) 项异常") {
                         ForEach(report.errors.indices, id: \.self) { index in
                             Text(report.errors[index]).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
-                Text(report.isCloud == false ? "此资料库位于本地，无法通过 iCloud 同步。" : "上传由 iCloud 安排，无法确认其他 Mac 是否收到。")
+                Text(report.isCloud == false ? "本地资料库，不通过 iCloud 同步。" :
+                     report.isCloud == true ? "上传由 iCloud 安排，无法确认其他 Mac 是否收到。" : "尚未确认资料库是否位于 iCloud。")
                     .foregroundStyle(WS.muted)
                 Divider()
                 Text("设备与最近归档").font(.system(size: 16, weight: .semibold))
@@ -765,7 +983,7 @@ private struct TransferDiagnostics: View {
                         }
                     }
                 }
-                Text("时间取本机可见的最新归档指针修改时间，数量按当前资料库列表统计。").foregroundStyle(WS.muted)
+                Text(report.devices.isEmpty ? "尚未发现设备记录。" : "时间取本机可见的最新归档指针修改时间，数量按当前资料库列表统计。").foregroundStyle(WS.muted)
             } else {
                 Text(model.offline ? "资料库离线，正在显示本机缓存。" : "尚无检查结果。").foregroundStyle(WS.muted)
             }

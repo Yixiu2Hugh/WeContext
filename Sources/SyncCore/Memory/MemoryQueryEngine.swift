@@ -11,9 +11,10 @@ struct MemoryQueryEngine {
 
     func run(_ tool: MemoryToolDefinition, arguments: Object) throws -> Object {
         let request = try MemoryArguments(tool: tool, arguments: arguments)
+        guard LocalStateStore.readable(localDirectory) else { throw MemoryQueryStore.stale }
         let store = try MemoryQueryStore(localDirectory)
         var output = try request.reference.map { try context($0, request, store) } ?? search(request, store)
-        guard fileStamp(store.directory.appendingPathComponent("catalog.json")) == store.snapshot else { throw MemoryQueryStore.stale }
+        guard LocalStateStore.readable(localDirectory), fileStamp(store.directory.appendingPathComponent("catalog.json")) == store.snapshot else { throw MemoryQueryStore.stale }
         output["notice"] = MemoryTools.clientNotice
         output["ok"] = true
         return ["content": [["type": "text", "text": Self.encode(output)]], "isError": false]

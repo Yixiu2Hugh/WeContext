@@ -10,6 +10,25 @@ extension UserDefaults {
 
 @MainActor enum UICheck {
     static var failures = 0
+
+    // Path-only defaults cannot authorize a library. Open a real empty directory
+    // in this test's private HOME before setting up the displayed rows.
+    @discardableResult
+    static func openLibrary(_ model: AppModel, authorized: Bool) -> URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
+        precondition(home.lastPathComponent == "preview-home" && home.deletingLastPathComponent().lastPathComponent == ".scratch")
+        let root = home.appendingPathComponent(UUID().uuidString)
+        try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        UserDefaults.standard.set(authorized, forKey: "import." + SHA256Hex.hash(string: root.path))
+        model.testOpen(root, delay: nil)
+        let deadline = Date().addingTimeInterval(8)
+        while (!model.idleForTest || model.preparingLibrary) && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(model.root == root && model.idleForTest && !model.preparingLibrary && model.canArchive == authorized)
+        model.hint = ""
+        return root
+    }
     // Set by library() before any row is decoded: the app files rows under 本机 only when the ids match.
     nonisolated(unsafe) static var deviceID = "fixture-mac"
     static func expect(_ name: String, _ condition: Bool, _ detail: String) {
@@ -140,6 +159,7 @@ extension UserDefaults {
                                                                     ("narrow", 1000.0, false, false, false, false), ("browse-only", 1240.0, false, true, true, false),
                                                                     ("manual", 1240.0, false, false, false, true)] {
             let model = AppModel(appearanceDefaults: .uiTest)
+            openLibrary(model, authorized: !browseOnly)
             model.device.name = longNames ? "小明的 16 英寸 MacBook Pro 办公电脑" : "MacBook Air"
             model.name = model.device.name
             Self.deviceID = model.device.id
@@ -154,14 +174,7 @@ extension UserDefaults {
                                       daysAgo: [0, 0, 1, 1, 3, 9][index]))
             }
             model.testPublish(rows)
-            let root = URL(fileURLWithPath: "/nonexistent/fixture")
-            model.root = root
-            model.choosing = false
-            model.indexed = true
             model.settings.autoScanOnLaunch = !manual
-            // Consent is keyed on the library path in UserDefaults.standard, which under the scratch HOME
-            // is a throwaway domain, so this grants nothing on the real machine.
-            UserDefaults.standard.set(!browseOnly, forKey: "import." + SHA256Hex.hash(string: root.path))
             precondition(browseOnly == model.browseOnly, "browse-only fixture must match the model's consent state")
             let size = CGSize(width: width, height: 800)
             let host = NSHostingView(rootView: RootView().environmentObject(model).frame(width: size.width, height: size.height))
@@ -228,13 +241,9 @@ extension UserDefaults {
         for (name, dark, authorized, automatic) in [("auto", false, true, true), ("dark-auto", true, true, true),
                                                      ("manual", false, true, false), ("browse", false, false, true), ("narrow", false, true, true)] {
             let model = AppModel(appearanceDefaults: .uiTest)
+            openLibrary(model, authorized: authorized)
             model.device.name = "MacBook Air"
             model.name = model.device.name
-            let root = URL(fileURLWithPath: "/nonexistent/fixture")
-            UserDefaults.standard.set(authorized, forKey: "import." + SHA256Hex.hash(string: root.path))
-            model.root = root
-            model.choosing = false
-            model.indexed = true
             model.settings.autoScanOnLaunch = automatic
             model.exclusions = "/Users/demo/客户甲/方案\n/Users/demo/客户乙"
             precondition(authorized == model.canArchive, "consent fixture")
@@ -346,9 +355,7 @@ extension UserDefaults {
         // Empty library, unauthorized Mac: only browsing, so the way forward is the confirm flow.
         expect("仅浏览空库指向归档确认", EmptyState.resolve(model, filtered: false) == .browseOnly, "browseOnly")
         // Same empty library once this Mac is authorized: nothing to do in automatic mode.
-        let root = URL(fileURLWithPath: "/nonexistent/fixture")
-        UserDefaults.standard.set(true, forKey: "import." + SHA256Hex.hash(string: root.path))
-        model.root = root
+        let root = openLibrary(model, authorized: true)
         expect("已授权空库显示空库", EmptyState.resolve(model, filtered: false) == .libraryEmpty, "libraryEmpty")
         // Rows exist but the sidebar filter hides them all: a filter story, not an empty library.
         model.testPublish([synthetic("摘要", deviceName: "别的主机")])
@@ -516,11 +523,9 @@ extension UserDefaults {
         }
         func fresh(_ browseOnly: Bool = false) -> AppModel {
             let model = AppModel(appearanceDefaults: .uiTest)
-            let root = URL(fileURLWithPath: "/nonexistent/fixture/" + UUID().uuidString)
-            model.root = root
-            model.choosing = false
-            model.indexed = true
-            UserDefaults.standard.set(!browseOnly, forKey: "import." + SHA256Hex.hash(string: root.path))
+            openLibrary(model, authorized: !browseOnly)
+            // This panel fixture starts before the first results are displayed.
+            model.showReport(nil)
             precondition(browseOnly == model.browseOnly, "fixture must match the model's consent state")
             return model
         }
@@ -849,20 +854,16 @@ extension UserDefaults {
 
     // The empty states that have a distinct next step, light and dark, in the real list column.
     static func emptyShots(_ output: URL) throws {
-        let root = URL(fileURLWithPath: "/nonexistent/fixture")
         for (name, dark, authorized, automatic, offline) in [("browse-only", false, false, true, false), ("manual", false, true, false, false),
                                                               ("auto", false, true, true, false), ("dark-browse-only", true, false, true, false),
                                                               ("offline", false, true, true, true), ("no-match", false, true, true, false)] {
             let model = AppModel(appearanceDefaults: .uiTest)
+            openLibrary(model, authorized: authorized)
             model.device.name = "MacBook Air"
             model.name = model.device.name
             Self.deviceID = model.device.id
-            model.root = root
-            model.choosing = false
-            model.indexed = true
             model.settings.autoScanOnLaunch = automatic
             model.offline = offline
-            UserDefaults.standard.set(authorized, forKey: "import." + SHA256Hex.hash(string: root.path))
             if name == "no-match" {
                 model.testPublish([synthetic("摘要", title: "本周销售跟进计划")])
                 model.keyword = "找不到这个词"

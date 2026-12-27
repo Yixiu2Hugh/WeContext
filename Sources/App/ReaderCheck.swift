@@ -608,7 +608,9 @@ import SyncCore
     wait { !model.handoff }
     precondition(launches == AgentKind.continuationTargets.count && model.targetStatus.contains("离线"))
     let offline = AppModel()
-    offline.testOpen(root, delay:nil)
+    // A cold offline open must use the already confirmed identity, just like launch.
+    UserDefaults.standard.set(root.path, forKey: "libraryRoot")
+    offline.restore()
     wait { offline.offline && offline.summaries.count == total + 1 }
     offline.select(offline.summaries[0])
     wait { offline.loaded != nil }

@@ -484,9 +484,21 @@ enum ArchiveOwnership {
     }
 
     static func examine(folder: URL, agent: AgentKind, device: String, reader: ArchiveReader) -> Finding {
-        guard folder.deletingLastPathComponent().path
-                == reader.layout.agentDirectory(deviceID: device, deviceName: "", agent: agent).path,
-              SessionFolderShape(folder.lastPathComponent) != .unknown else { return .unowned }
+        let expected = reader.layout.agentDirectory(deviceID: device, deviceName: "", agent: agent)
+        let parent = folder.deletingLastPathComponent()
+        if parent.path != expected.path {
+            // Foundation can enumerate /var/... as /private/var/... . Accept only
+            // this system alias, on the exact checked path, for the same directory.
+            var left = stat(), right = stat()
+            guard (parent.path.hasPrefix("/private/var/") && expected.path.hasPrefix("/var/"))
+                    || (expected.path.hasPrefix("/private/var/") && parent.path.hasPrefix("/var/")),
+                  let canonical = try? checked(parent, under: reader.layout.root),
+                  canonical.path == expected.standardizedFileURL.path,
+                  lstat(parent.path, &left) == 0, lstat(expected.path, &right) == 0,
+                  left.st_mode & S_IFMT == S_IFDIR, right.st_mode & S_IFMT == S_IFDIR,
+                  left.st_dev == right.st_dev, left.st_ino == right.st_ino else { return .unowned }
+        }
+        guard SessionFolderShape(folder.lastPathComponent) != .unknown else { return .unowned }
         guard let pointer = try? decode(Pointer.self, reader.read(folder.appendingPathComponent("current.json"))),
               pointer.retiredVersion == nil, (1...99999998).contains(pointer.version) else { return .unowned }
         let directory = folder.appendingPathComponent(String(format: "versions/%08d", pointer.version))

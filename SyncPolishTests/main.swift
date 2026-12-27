@@ -6,11 +6,12 @@
 //   swift build -c release --scratch-path "$d" --product SelfCheck
 //   swiftc -O -I "$d/release/Modules" -I Sources/CSQLite -I "$d/release/CZstd.build" \
 //     SyncPolishTests/main.swift "$d/release"/{SyncCore,ImporterKit}.build/*.o \
-//     "$d/release"/CZstd.build/{common,decompress}/*.o -lsqlite3 -o "$d/polish" && "$d/polish"
+//     "$d/release"/CZstd.build/{common,decompress}/*.o -lsqlite3 -o "$d/polish"
+//   mkdir -p "$d/home"
+//   HOME="$d/home" CFFIXED_USER_HOME="$d/home" "$d/polish"
 //
-// Run the same binary against a build of the sources before the ordering fix and the seven
-// assertions in rangeChangeKeepsTimelineOrder fail; every other case passes on both builds.
-// That difference is the evidence the range cases detect the defect instead of passing on anything.
+// Verify both the timeline and every version through the live and staged directories.
+// Run the same sequence in the isolated HOME and the system temporary directory.
 import Foundation
 import SyncCore
 import ImporterKit
@@ -48,8 +49,8 @@ struct Fixture {
     }
 }
 
-func workBuddyFixture(lines: [Data]) throws -> Fixture {
-    let home = manager.temporaryDirectory.resolvingSymlinksInPath()
+func workBuddyFixture(lines: [Data], base: URL = manager.temporaryDirectory) throws -> Fixture {
+    let home = base.resolvingSymlinksInPath()
         .appendingPathComponent("ws-polish-" + UUID().uuidString, isDirectory: true)
     let folder = home.appendingPathComponent(".workbuddy/projects/demo", isDirectory: true)
     try manager.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -84,23 +85,111 @@ func remove(_ fixture: Fixture) { try? manager.removeItem(at: fixture.home) }
 /// Before the fix those were appended after the retained ones, so widening and then narrowing
 /// each rewrote the numbered order.
 func rangeChangeKeepsTimelineOrder() throws {
+    let home = manager.homeDirectoryForCurrentUser
+    guard home.path == ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"],
+          home.path == ProcessInfo.processInfo.environment["HOME"] else { throw Failure(message: "isolated HOME required") }
+    let regular = try rangeSequence("HOME", base: home)
+    let temporary = try rangeSequence("TEMP", base: manager.temporaryDirectory)
+    check("HOME 与 TEMP 五轮的版本归属、指针、消息和清理结果完全一致", regular == temporary)
+}
+
+// Compare each version against the bytes and directory identity captured
+// when it was the checked, readable current version. A rewrite is not a move.
+struct PublishedVersion: Equatable {
+    let device, inode: UInt64
+    let files: [String:Data]
+    init(_ directory: URL) throws {
+        let attrs = try manager.attributesOfItem(atPath: directory.path)
+        guard attrs[.type] as? FileAttributeType == .typeDirectory,
+              let volume = attrs[.systemNumber] as? NSNumber,
+              let number = attrs[.systemFileNumber] as? NSNumber else { throw Failure(message:"missing version directory") }
+        device = volume.uint64Value
+        inode = number.uint64Value
+        var snapshot = [String:Data]()
+        for path in try manager.subpathsOfDirectory(atPath: directory.path) {
+            let file = directory.appendingPathComponent(path)
+            let type = try manager.attributesOfItem(atPath:file.path)[.type] as? FileAttributeType
+            if type == .typeDirectory { snapshot[path + "/"] = Data() }
+            else if type == .typeRegular { snapshot[path] = try Data(contentsOf:file) }
+            else { throw Failure(message:"unexpected link or special file") }
+        }
+        files = snapshot
+    }
+}
+
+func rangeSequence(_ location: String, base: URL) throws -> [String] {
     let fixture = try workBuddyFixture(lines: [
         try line("boundary", "七天内", Calendar.current.date(byAdding: .day, value: -7, to: dates.now)!.addingTimeInterval(3600)),
         try line("month", "一个月内", dates.now.addingTimeInterval(-20 * 86400)),
         try line("year", "一年内", dates.oneYearAgo.addingTimeInterval(3600)),
-    ])
+    ], base: base)
     defer { remove(fixture) }
-    _ = fixture.run(.week)
+    struct Pointer: Decodable { let version: Int; let digest: String }
+    struct Pending: Decodable {
+        struct Item: Decodable { let version: Int; let digest: String }
+        let agent, folder, sessionID: String
+        let versions: [Item]
+    }
+    var history = [Int:PublishedVersion](), trace = [String]()
+    var v3Pointer: Data?
+    func verify(_ result: ImportProgress, step: Int) throws -> Bool {
+        let rows = fixture.reader.summaries()
+        guard rows.count == 1, let row = rows.first else { throw Failure(message:"expected one session") }
+        let current = try fixture.reader.load(sessionFolder:row.folder)
+        let bytes = try Data(contentsOf:row.folder.appendingPathComponent("current.json"))
+        let head = try JSONDecoder().decode(Pointer.self,from:bytes)
+        let n = min(step,3), name = { (v:Int) in String(format:"%08d",v) }
+        let live = row.folder.appendingPathComponent("versions")
+        let aside = fixture.library.appendingPathComponent(".cleanup/polish/\(row.agent.rawValue)/\(row.folder.lastPathComponent)")
+        let active = try manager.contentsOfDirectory(atPath:live.path).sorted()
+        let moved = manager.fileExists(atPath:aside.path) ? try manager.contentsOfDirectory(atPath:aside.path).sorted() : []
+        let version = try PublishedVersion(live.appendingPathComponent(name(n)))
+        if step <= 3 { history[n] = version }
+        if step == 3 { v3Pointer = bytes }
+        let messages = current.session.messages.map(\.text)
+        let observation = "step=\(step) head=\(head.version) live=\(active) pending=\(moved) staged=\(result.stagedVersions) deleted=\(result.deletedVersions) messages=\(messages)"
+        let parent = fixture.reader.layout.agentDirectory(deviceID: "polish", deviceName: "Polish", agent: .workbuddy)
+        let alias = parent.path != row.folder.deletingLastPathComponent().path
+        print("OBSERVE \(location) alias=\(alias) \(observation)")
+        trace.append(observation)
+        guard result.phase == .completed, result.failedSessions.isEmpty,
+              result.deletedVersions == 0, result.freedBytes == 0, result.expiredCount == 0, result.removedCopies == 0,
+              result.importedThisRun == (step == 1 ? 1 : 0), result.updatedThisRun == ([2,3].contains(step) ? 1 : 0),
+              result.stagedVersions == (step == 2 ? 1 : 0), active == (n == 1 ? [name(1)] : (2...n).map(name)),
+              moved == (n == 1 ? [] : [name(1)]), (active + moved).sorted() == (1...n).map(name),
+              !current.fallback, head.version == n, current.version == n, row.version == n,
+              let manifest = version.files["manifest.json"], head.digest == SHA256Hex.hash(data:manifest),
+              step < 3 || bytes == v3Pointer,
+              messages == Array(["一年内","一个月内","七天内"].suffix(n)) else { return false }
+        for v in 1...n {
+            let root = v == 1 && n > 1 ? aside : live
+            guard try PublishedVersion(root.appendingPathComponent(name(v))) == history[v] else { return false }
+        }
+        if n >= 2 {
+            let record = fixture.home.appendingPathComponent("state/cleanup-pending-v1.json")
+            let ledger = try JSONDecoder().decode([Pending].self,from:Data(contentsOf:record))
+            guard ledger.count == 1, let entry = ledger.first, entry.folder == row.folder.lastPathComponent,
+                  entry.agent == row.agent.rawValue, entry.sessionID == current.session.id,
+                  entry.versions.count == 1, entry.versions[0].version == 1,
+                  let first = history[1]?.files["manifest.json"],
+                  entry.versions[0].digest == SHA256Hex.hash(data:first) else { return false }
+        }
+        return true
+    }
+    let first = fixture.run(.week)
+    check("\(location) 首版可读且未清理",try verify(first, step:1))
     let week = fixture.texts()
     check("7 天只收范围内一条", week == ["七天内"], "\(week)")
 
-    _ = fixture.run(.month)
+    let second = fixture.run(.month)
+    check("\(location) v1 原目录已移入待清区且账本匹配，v2 完整",try verify(second, step:2))
     let month = fixture.texts()
     check("扩到 1 个月按时间先后排列", month == ["一个月内", "七天内"], "\(month)")
     check("扩到 1 个月后文档编号与事件时间一致",
           documentOrder(fixture).first?.contains("一个月内") == true, "\(documentOrder(fixture))")
 
-    _ = fixture.run(.year)
+    let third = fixture.run(.year)
+    check("\(location) v1/v2 完整，v3 为当前版本",try verify(third, step:3))
     let year = fixture.texts()
     check("扩到 1 年按时间先后排列", year == ["一年内", "一个月内", "七天内"], "\(year)")
 
@@ -108,14 +197,15 @@ func rangeChangeKeepsTimelineOrder() throws {
     check("缩回 7 天不新增版本", narrowed.updatedThisRun == 0 && narrowed.importedThisRun == 0, "\(narrowed)")
     check("缩回 7 天后已归档内容保留且顺序不变", fixture.texts() == ["一年内", "一个月内", "七天内"], "\(fixture.texts())")
     // week -> v1, month -> v2, year -> v3. Narrowing must not add a v4: the message set is unchanged.
-    check("缩回 7 天后版本数仍为 3", fixture.versions() == 3, "versions=\(fixture.versions())")
+    check("\(location) 缩回 7 天后仍有三个原版，v3 指针原样，无删除或新增",try verify(narrowed,step:4))
 
     let again = fixture.run(.week)
     check("重复归档完全无变化", again.parsedSessions == 0 && again.skippedUnchanged == 1
           && again.importedThisRun == 0 && again.updatedThisRun == 0, "\(again)")
-    check("重复归档后顺序和版本稳定",
-          fixture.texts() == ["一年内", "一个月内", "七天内"] && fixture.versions() == 3,
-          "\(fixture.texts()) versions=\(fixture.versions())")
+    let stable = try verify(again, step:5)
+    check("\(location) 重复归档后顺序、三个原版、账本与指针均稳定",
+          fixture.texts() == ["一年内", "一个月内", "七天内"] && stable)
+    return trace
 }
 
 /// A cancelled scan must stop between sessions, keep what it published, and let the next scan

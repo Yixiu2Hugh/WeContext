@@ -568,7 +568,7 @@ struct ArchiveRetention {
                 out.kept.append("清理期间归档发生变化，本次未作废会话，下次维护再看")
                 return finish(left)
             }
-            try json(Pointer(version: 0, digest: "expired:" + String(head.version), title: "")).write(to: pointer, options: .atomic)
+            try layout.writes.write(json(Pointer(version: 0, digest: "expired:" + String(head.version), title: "")), to: pointer)
             pointerData = try reader.read(pointer)
             guard (try? decode(Pointer.self, pointerData))?.retiredVersion == head.version else { throw StorageError.conflict }
             // From here the folder is the retired pointer alone: the versions are on their way
@@ -738,10 +738,10 @@ struct ArchiveRetention {
     private func clear(_ url: URL) {
         for name in (try? files.contentsOfDirectory(atPath: url.path)) ?? [] {
             let child = url.appendingPathComponent(name)
-            if Self.finder(name), Self.kind(child, S_IFREG) { _ = unlink(child.path) }
+            if Self.finder(name), Self.kind(child, S_IFREG) { try? layout.writes.remove(child) }
             else if Self.kind(child, S_IFDIR) { clear(child) }
         }
-        _ = rmdir(url.path)
+        try? layout.writes.remove(url, folder: true)
     }
 
     private enum Removal { case deleted(freed: Int), kept(freed: Int) }
@@ -812,7 +812,7 @@ struct ArchiveRetention {
             // Nothing of the item is left but its manifest: a pass stopped after the last of the
             // item's files went and before the manifest did. It goes now, and the folders with it.
             if held.lacking.count == manifest.files.count {
-                guard unlink(index.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                try layout.writes.remove(index)
                 clear(dir)
                 return Self.gone(dir) ? .deleted(freed: payload.count) : .kept(freed: payload.count)
             }
@@ -846,7 +846,7 @@ struct ArchiveRetention {
                 guard stamp(file.url) == file.stamp else { throw StorageError.conflict }
                 // `unlink` on a file that was read: it refuses a folder, so nothing goes that
                 // was not matched.
-                guard unlink(file.url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                try layout.writes.remove(file.url)
                 freed += file.size
             }
             // Deleted is what is gone. An item whose directory is still there, whatever it holds
@@ -958,8 +958,6 @@ struct ArchiveRetention {
     /// One rename, inside the library: the directory keeps its inode and its place in the
     /// cloud. It fails rather than fall back to a copy.
     private func move(_ from: URL, to: URL) throws {
-        try files.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard !files.fileExists(atPath: to.path) else { throw StorageError.conflict }
-        guard rename(from.path, to.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try layout.writes.move(from, to: to)
     }
 }

@@ -68,6 +68,7 @@ public struct ImportProgress: Sendable, Hashable {
     /// was running. What it cleaned before that counts in removedCopies; what it did not reach
     /// is neither cleaned nor deferred, and the next run starts over.
     public var cleanupInterrupted = false
+    public var settingsUnavailable = false
     public var failedSessions: [String]
     public var startedAt: Date?
     public var finishedAt: Date?
@@ -173,8 +174,9 @@ public final class ImportCoordinator: @unchecked Sendable {
     var cloud = CloudSync.Provider.system
 
     public init(libraryRoot: URL, home: URL, device: DeviceIdentity, settings: LocalSettings,
-                state: LocalStateStore, onProgress: @escaping @Sendable (ImportProgress) -> Void) {
-        let layout = LibraryLayout(root: libraryRoot)
+                state: LocalStateStore, authorization: LibraryAuthorization? = nil,
+                onProgress: @escaping @Sendable (ImportProgress) -> Void) {
+        let layout = LibraryLayout(root: libraryRoot, authorization: LibraryAuthorization(root: libraryRoot, parent: authorization, state: state))
         writer = ArchiveWriter(layout: layout, device: device, home: home, approvals: state.approvals)
         reader = ArchiveReader(layout: layout)
         self.state = state
@@ -185,9 +187,19 @@ public final class ImportCoordinator: @unchecked Sendable {
     /// Where the writer keeps its open commit records, in this Mac's state: one folder has one at a time.
     private var journal: ArchiveJournal {
         ArchiveJournal(open: { [self] record in
-            try state.saveCommits(state.loadCommits().filter { $0.agent != record.agent || $0.folder != record.folder } + [record])
+            try state.updateCommits { records in
+                try writer.layout.writes.verify()
+                guard !records.contains(where: { $0.agent == record.agent && $0.folder == record.folder }) else {
+                    throw LocalStateStore.JournalUnavailable()
+                }
+                return records + [record]
+            }
         }, close: { [self] record in
-            try? state.saveCommits(state.loadCommits().filter { $0 != record })
+            try state.updateCommits { records in
+                try writer.layout.writes.verify()
+                guard records.contains(record) else { throw LocalStateStore.JournalUnavailable() }
+                return records.filter { $0 != record }
+            }
         })
     }
 
@@ -200,19 +212,40 @@ public final class ImportCoordinator: @unchecked Sendable {
     /// following it.
     private var followed = [String: CommitRecord]()
 
-    private func finishWrites() {
+    private func finishWrites() throws {
         followed = [:]
-        let records = state.loadCommits()
-        guard !records.isEmpty, let lock = try? CommitLock.take(writer.layout.stagingDirectory.appendingPathComponent("retention.lock")) else { return }
-        let (open, committed) = writer.settle(records)
-        lock.release()
-        try? state.saveCommits(open)
-        for record in committed { followed[record.agent.rawValue + "/" + record.folder] = record }
+        guard try !state.readCommits().isEmpty else { return }
+        guard let lock = try CommitLock.take(writer.layout.stagingDirectory.appendingPathComponent("retention.lock"),
+                                             using: writer.layout.writes) else { throw ArchiveBusy() }
+        defer { lock.release() }
+        var settled = [CommitRecord]()
+        try state.updateCommits { records in
+            try writer.layout.writes.verify()
+            let result = writer.settle(records)
+            try writer.layout.writes.verify()
+            settled = result.committed
+            return result.open
+        }
+        for record in settled { followed[record.agent.rawValue + "/" + record.folder] = record }
+    }
+
+    private var settingsCurrent: Bool { writer.layout.writes.preferences?.current != false }
+
+    // Recheck the same policy revision even for a deferred checkpoint.
+    private func saveProgress(_ progress: [String: SessionProgress]) {
+        guard settingsCurrent else { return }
+        state.saveProgress(progress)
+    }
+
+    private func preferencesForPass() throws -> LibraryPreferences {
+        let prefs = try writer.layout.writes.checkedPreferences(state)
+        _ = try state.readCommits()
+        return prefs ?? LibraryPreferences(deviceNameOverride: nil)
     }
 
     public func pause() { condition.lock(); paused = true; condition.unlock() }
     public func resume() { condition.lock(); paused = false; condition.broadcast(); condition.unlock() }
-    public func cancel() { condition.lock(); cancelled = true; condition.broadcast(); condition.unlock() }
+    public func cancel() { writer.layout.writes.revoke(); condition.lock(); cancelled = true; condition.broadcast(); condition.unlock() }
 
     /// One scan of this Mac's importable sources: the importer's own path and symlink
     /// rules, newest first. The library check counts from the same list, so the two can
@@ -378,19 +411,23 @@ public final class ImportCoordinator: @unchecked Sendable {
     private func maintain(now: Date, result: inout ImportProgress, progress: inout [String:SessionProgress],
                           blocked: [String: BlockedSession] = [:]) {
         func stopped() -> Bool {
+            guard writer.layout.writes.valid else { return true }
             condition.lock()
             defer { condition.unlock() }
             return cancelled || paused
         }
         // The cleanup stops itself when the settings change under it.
-        func halted() -> Bool { stopped() || state.loadPreferences().settings != settings }
-        guard state.loadPreferences().settings == settings else { return }
+        func halted() -> Bool { stopped() || !settingsCurrent }
+        guard !halted() else { return }
         // Writes and cleanup hold one lock between them, on this Mac. A pass that cannot take
         // it does nothing and says so; a library that cannot hold the lock file is not one
         // this pass can take from.
         let taken: CommitLock?
-        do { taken = try CommitLock.take(writer.layout.stagingDirectory.appendingPathComponent("retention.lock")) }
-        catch { return }
+        do { taken = try CommitLock.take(writer.layout.stagingDirectory.appendingPathComponent("retention.lock"), using: writer.layout.writes) }
+        catch {
+            if writer.layout.writes.valid { result.failedSessions.append("无法锁定资料库，本次未清理。请检查访问权限后重试。") }
+            return
+        }
         guard let lock = taken else {
             result.failedSessions.append("资料库正被另一处写入或清理，本次未移入、未删除，下次自动重试。")
             return
@@ -405,7 +442,7 @@ public final class ImportCoordinator: @unchecked Sendable {
             entry.version = version
             entry.publishedStamp = archiveStamp(folder, version: version)
             progress[key] = entry
-            state.saveProgress(progress)
+            saveProgress(progress)
         }
         let policy = ArchiveRetention(reader: reader, device: writer.device, settings: settings,
                                       cutoff: settings.historyRange.earliestDate(at: now), cloud: cloud)
@@ -429,9 +466,10 @@ public final class ImportCoordinator: @unchecked Sendable {
         // What the pass committed is on disk when it leaves through here, a cancelled or
         // interrupted pass included: the record of what it moved and what is still pending.
         // An item the record names and the directory has lost is forgotten by the next pass.
-        defer { if pending != atStart || rewrote { try? state.savePending(pending) } }
+        defer { if (pending != atStart || rewrote) && writer.layout.writes.valid { try? state.savePending(pending) } }
         // Given a folder's pending items before anything moves: written at once.
         func record(_ entry: PendingSession) throws {
+            try writer.layout.writes.verify()
             var next = pending.filter { $0.agent != entry.agent || $0.folder != entry.folder }
             next.append(entry)
             try state.savePending(next)
@@ -472,7 +510,7 @@ public final class ImportCoordinator: @unchecked Sendable {
         // the file.
         var ledgerChanged = false
         defer {
-            if ledgerChanged, let data = try? json(saved), data != oldLedger,
+            if ledgerChanged, writer.layout.writes.valid, let data = try? json(saved), data != oldLedger,
                (try? data.write(to: ledger, options: .atomic)) == nil { ledgerFailed = true }
         }
         // A cursor names the folder it published, so it is looked up by that name. More than
@@ -645,7 +683,7 @@ public final class ImportCoordinator: @unchecked Sendable {
                         entry.version = current.version
                         entry.publishedStamp = stamp
                         progress[key] = entry
-                        state.saveProgress(progress)
+                        saveProgress(progress)
                     }
                     cursor = key
                     // The cursor's key must be this session's own. A key is the hash of the
@@ -678,7 +716,7 @@ public final class ImportCoordinator: @unchecked Sendable {
                             // this one, the read-back that follows included, is to vouch for it.
                             guard let opened, writer.names(opened, in: home) else { throw StorageError.conflict }
                             committed(clean.version, follow, home)
-                            self.journal.close(opened)
+                            try self.journal.close(opened)
                             // Handed back by its record: the pass reads the version again, and
                             // counts on it only while the pointer still names that very commit.
                             return Committed(read: clean, record: opened)
@@ -699,10 +737,15 @@ public final class ImportCoordinator: @unchecked Sendable {
                         return
                     }
                 } catch {
+                    if error is LocalStateStore.JournalUnavailable {
+                        result.failedSessions.append(error.localizedDescription)
+                        result.cleanupInterrupted = true
+                        return
+                    }
                     // The retention pass stops itself when the settings change under it, with
                     // the same error a real integrity problem raises. Say which one it was.
                     if stopped() { result.phase = .cancelled; return }
-                    if state.loadPreferences().settings != settings { result.cleanupInterrupted = true; return }
+                    if !settingsCurrent { result.cleanupInterrupted = true; return }
                     result.failedSessions.append(title + " · 归档清理未完成，请检查同步状态和文件完整性。")
                 }
             }
@@ -742,18 +785,44 @@ public final class ImportCoordinator: @unchecked Sendable {
     // are, until a run reads them completely.
     public func maintainOnly(now: Date = Date()) -> ImportProgress {
         var result = ImportProgress(phase: .completed, startedAt: now)
-        guard state.loadPreferences().settings == settings else { return result }
+        do {
+            guard try preferencesForPass().settings == settings else { return result }
+        } catch {
+            result.phase = .failed
+            result.settingsUnavailable = error is LocalStateStore.SettingsUnavailable
+            result.failedSessions.append(error.localizedDescription)
+            result.finishedAt = Date()
+            return result
+        }
+        guard writer.layout.writes.valid, let current = writer.layout.writes.stamp,
+              (try? state.bind(current)) != nil else {
+            result.phase = .cancelled
+            result.finishedAt = Date()
+            return result
+        }
         guard let blocked = try? state.readBlocked() else {
             result.failedSessions.append("受阻会话记录无法读取，本次未清理文件副本；请检查本机状态目录后重试。")
             result.finishedAt = Date()
             return result
         }
         var progress = state.loadProgress()
-        finishWrites()
+        do { try finishWrites() }
+        catch {
+            result.phase = .failed
+            result.settingsUnavailable = error is LocalStateStore.SettingsUnavailable
+            result.failedSessions.append(error.localizedDescription)
+            result.finishedAt = Date()
+            return result
+        }
         maintain(now: now, result: &result, progress: &progress, blocked: blocked)
         // What the pass committed is saved when it stopped part-way as well, so the next
         // pass does not clean the same copies twice or forget a version it committed.
-        if result.expiredCount + result.removedCopies > 0 { state.saveProgress(progress) }
+        if !settingsCurrent {
+            result.cleanupInterrupted = true
+            result.settingsUnavailable = true
+            result.failedSessions.append(LocalStateStore.SettingsUnavailable().localizedDescription)
+        }
+        if result.expiredCount + result.removedCopies > 0 { saveProgress(progress) }
         result.finishedAt = Date()
         return result
     }
@@ -767,11 +836,16 @@ public final class ImportCoordinator: @unchecked Sendable {
         let earliest = settings.historyRange.earliestDate(at: now).timeIntervalSince1970
         onProgress(result)
         var progress = state.loadProgress()
-        let prefs = state.loadPreferences()
         let authorizations = (try? json(writer.approvals.sorted())) ?? Data()
         do {
+            let prefs = try preferencesForPass()
+            if let bound = try state.identity(), bound != writer.layout.writes.stamp { throw StorageError.libraryChanged }
+            if writer.layout.writes.stamp == nil && state.hasArchiveState { throw StorageError.libraryChanged }
             try writer.register()
-            finishWrites()
+            try writer.layout.writes.verify()
+            guard let current = writer.layout.writes.stamp else { throw StorageError.libraryChanged }
+            try state.bind(current)
+            try finishWrites()
             let list = scanned ?? sources()
             result.totalSessions = list.count
             result.phase = .importing
@@ -795,11 +869,11 @@ public final class ImportCoordinator: @unchecked Sendable {
             let options = try json(settings) + authorizations
             var changes = 0
             var checkpoint = Date()
-            defer { if changes > 0 { state.saveProgress(progress) } }
+            defer { if changes > 0 && writer.layout.writes.stamp?.status == .current { saveProgress(progress) } }
             // Written before the cleanup below runs, and again on the way out of a run that
             // stopped early, so what this run recorded is never lost; the first write is the
             // one that decides here if the cleanup may run.
-            defer { if blocked != blockedBefore { state.saveBlocked(blocked) } }
+            defer { if blocked != blockedBefore && writer.layout.writes.stamp?.status == .current { state.saveBlocked(blocked) } }
             var pending: ReadAhead?
             defer { pending?.group.wait() }
             // The folders under the older naming of this device and source, read by their
@@ -832,7 +906,8 @@ public final class ImportCoordinator: @unchecked Sendable {
                 }
                 let stop = cancelled
                 condition.unlock()
-                if stop { result.phase = .cancelled; break }
+                if !settingsCurrent { throw LocalStateStore.SettingsUnavailable() }
+                if stop || !writer.layout.writes.valid { result.phase = .cancelled; break }
                 result.phase = .importing
                 let agent: AgentKind = snapshot.source.archiveKind
                 result.currentTitle = agent.displayName
@@ -841,7 +916,7 @@ public final class ImportCoordinator: @unchecked Sendable {
                     if changes >= 64 || (changes > 0 && Date().timeIntervalSince(checkpoint) >= 2) {
                         changes = 0
                         checkpoint = Date()
-                        state.saveProgress(progress)
+                        if writer.layout.writes.stamp?.status == .current { saveProgress(progress) }
                     }
                     if Date() >= nextUpdate {
                         nextUpdate = Date().addingTimeInterval(0.15)
@@ -1139,6 +1214,8 @@ public final class ImportCoordinator: @unchecked Sendable {
                     }
                     changes += 1
                 } catch {
+                    guard writer.layout.writes.valid else { result.phase = .cancelled; break }
+                    if error is LocalStateStore.JournalUnavailable || error is LocalStateStore.SettingsUnavailable { throw error }
                     // A known storage state already says what happened and what was kept; only
                     // collapse unexpected errors, so an evicted or half-arrived version is not
                     // reported as a generic read/write failure.
@@ -1154,6 +1231,7 @@ public final class ImportCoordinator: @unchecked Sendable {
             // for a later run; the rest are cleaned under the same retention checks. Since
             // 1.5.6 it runs whatever the settings are: every session is brought down to one
             // version, and the settings add expiring sessions and clearing copies.
+            if !writer.layout.writes.valid { result.phase = .cancelled }
             if result.phase != .cancelled {
                 // The set is saved first, so the pass below and the standalone pass after it
                 // read what this run recorded. A set that could not be written back is not
@@ -1171,15 +1249,20 @@ public final class ImportCoordinator: @unchecked Sendable {
                         ? "受阻会话记录无法写入，本次未清理文件副本；请检查本机状态目录后重试。"
                         : "受阻会话记录无法读取，本次未清理文件副本；请检查本机状态目录后重试。")
                 } else {
-                    maintain(now: now, result: &result, progress: &progress, blocked: blocked)
+                    if prefs.settings == settings { maintain(now: now, result: &result, progress: &progress, blocked: blocked) }
                 }
                 changes += 1
             }
+            if !settingsCurrent { throw LocalStateStore.SettingsUnavailable() }
             if result.phase != .cancelled { result.phase = .completed }
             result.needsRescan = !retriedThisRun.isEmpty
         } catch {
-            result.phase = .failed
-            result.failedSessions.append(error.localizedDescription)
+            if condition.withLock({ cancelled }) { result.phase = .cancelled }
+            else {
+                result.phase = .failed
+                result.settingsUnavailable = error is LocalStateStore.SettingsUnavailable
+                result.failedSessions.append(error.localizedDescription)
+            }
         }
         result.finishedAt = Date()
         onProgress(result)

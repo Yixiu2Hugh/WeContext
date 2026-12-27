@@ -25,6 +25,129 @@ final class AppModel: ObservableObject {
         appearance = initial
     }
 
+    // This short lock covers the gap between Sparkle accepting the final reply
+    // and AppKit receiving the quit event. Normal downloads never pause work.
+    @Published private(set) var restartingForUpdate = false
+
+    #if WECONTEXT_SPARKLE
+    // Capture only this opening's confirmed identity. Reading the path can
+    // disprove it, never create a grant or promote a browsing-only library.
+    struct UpdateLibrary: Equatable, Sendable {
+        let generation: UUID
+        let deviceID: String
+        let root: URL?
+        let stamp: LibraryStamp?
+
+        enum Status { case current, unavailable, changed }
+        var status: Status {
+            guard let root else { return stamp == nil ? .current : .changed }
+            guard let stamp else { return .changed }
+            let local = LocalStateStore(directory: stamp.directory.appendingPathComponent(deviceID))
+            guard stamp.belongs(to: root), local.isBound(to: stamp) else { return .changed }
+            switch stamp.status {
+            case .current: return .current
+            case .unavailable: return .unavailable
+            case .replaced: return .changed
+            }
+        }
+    }
+
+    var updateLibrary: UpdateLibrary? {
+        let path = UserDefaults.standard.string(forKey: "libraryRoot")
+        guard root?.path == path else { return nil }
+        if let root {
+            guard let identity, savedStamp(root) == identity,
+                  state?.directory.path == identity.directory.appendingPathComponent(device.id).path else { return nil }
+        } else if identity != nil { return nil }
+        return UpdateLibrary(generation: liveID, deviceID: device.id, root: root, stamp: identity)
+    }
+
+    // A manual quit only needs a stable, recoverable selection. This is
+    // never an opening, an import grant or permission to relaunch.
+    struct UpdateExitRecord: Equatable {
+        fileprivate let selection: UpdateLibrary
+        fileprivate let detached: Bool
+        fileprivate let status: LibraryStamp.Status?
+    }
+
+    var updateExitRecord: UpdateExitRecord? {
+        let selection: UpdateLibrary
+        if let opening = updateLibrary {
+            selection = opening
+        } else {
+            // A replacement can have closed the opening. Keep the old
+            // persisted identity, never adopt whatever now occupies its path.
+            guard root == nil, identity == nil,
+                  let path = UserDefaults.standard.string(forKey: "libraryRoot") else { return nil }
+            let url = URL(fileURLWithPath: path)
+            guard let saved = savedStamp(url) else { return nil }
+            selection = UpdateLibrary(generation: liveID, deviceID: device.id, root: url, stamp: saved)
+        }
+        if let stamp = selection.stamp {
+            let local = LocalStateStore(directory: stamp.directory.appendingPathComponent(device.id))
+            guard local.isBound(to: stamp) else { return nil }
+        }
+        return UpdateExitRecord(selection: selection, detached: root == nil, status: selection.stamp?.status)
+    }
+
+    // Do not discard a draft or revoke a different, newly selected opening.
+    // A temporary outage keeps its binding. A replaced library must be
+    // confirmed again through the ordinary picker.
+    func recoverUpdateLibrary() {
+        guard let root, let identity, updateWaitReason == nil,
+              !restartingForUpdate, UserDefaults.standard.string(forKey: "libraryRoot") == root.path else { return }
+        if savedStamp(root) != identity || updateLibrary?.status == .changed {
+            requireConfirmation()
+        }
+    }
+    #endif
+
+    var archiveWorkInProgress: Bool {
+        busy || preparingLibrary || maintenance != nil || cancelledMaintenance != nil
+    }
+
+    // Returning from a preview leaves the empty picker open. It should
+    // delay automatic restart, but there is no draft to block an explicit
+    // quit. A live candidate, settings and actual work block both.
+    var automaticRestartWaitReason: String? {
+        if choosing && root != nil { return "请先完成或取消资料库选择，再继续更新。" }
+        return updateWaitReason
+    }
+
+    var updateWaitReason: String? {
+        if candidate != nil {
+            return "请先完成或取消资料库选择，再继续更新。"
+        }
+        if preferences || memoryPresented || appearance != savedAppearance {
+            return "请先保存或取消设置，关闭设置窗口后会自动重启。"
+        }
+        if handoff { return "正在继续对话，完成后会自动重启。" }
+        if busy && progress.phase == .paused { return "请先继续或停止已暂停的归档，完成后会自动重启。" }
+        if archiveWorkInProgress || configuring || refreshing || checkingCloud || pendingExplicitRequestVisible {
+            return "正在处理资料库，完成后会自动重启。"
+        }
+        return nil
+    }
+
+    func prepareForUpdateRestart(_ ready: @escaping @MainActor () -> Void) {
+        guard !restartingForUpdate, updateWaitReason == nil else { return }
+        restartingForUpdate = true
+        // Drain even an old generation's cancelled work, whose visible flags
+        // can have already been cleared after switching libraries.
+        let drained = DispatchGroup()
+        for worker in [queue, refreshQueue, cloudQueue] { worker.async(group: drained) {} }
+        drained.notify(queue: .main) { ready() }
+    }
+
+    func releaseUpdateRestart() {
+        guard restartingForUpdate else { return }
+        restartingForUpdate = false
+        #if WECONTEXT_SPARKLE
+        guard updateLibrary?.status == .current else { return }
+        #endif
+        resumeMonitoring()
+    }
+
     func saveAppearance() {
         guard savedAppearance != appearance else { return }
         appearanceDefaults.set(appearance.rawValue, forKey: AppAppearance.key)
@@ -40,11 +163,16 @@ final class AppModel: ObservableObject {
     @Published var preview: ImportPreview?
     @Published var candidate: URL?
     @Published var devices = [DeviceRecord]()
+    private(set) var deviceListIncomplete = false
+    private(set) var cachedDeviceIDs = Set<String>()
+    private var rowDeviceNames = [String:String]()
     @Published var summaries = [SessionSummary]() {
         didSet {
             cachedGroups = nil
             counts = [:]
+            rowDeviceNames = [:]
             for item in summaries {
+                if counts[item.deviceID] == nil { rowDeviceNames[item.deviceID] = item.deviceName }
                 counts[item.deviceID, default: 0] += 1
                 counts[item.deviceID + item.agent.rawValue, default: 0] += 1
             }
@@ -115,7 +243,10 @@ final class AppModel: ObservableObject {
     }
     @Published var preferences = false
     @Published var choosing = true {
-        didSet { memory.setDirectory(choosing ? nil : readyDirectory) }
+        didSet {
+            memory.setDirectory(choosing ? nil : readyDirectory,
+                                deferUntilRequested: loadedPreferences == nil && state?.fromLegacyBrowser == true)
+        }
     }
     @Published private(set) var handoff = false
     @Published private(set) var needsAccess = false
@@ -140,7 +271,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var libraryCheck: LibraryCheckSummary?
     var browseOnly: Bool { !consent }
     private let watcher = SyncWatcher()
-    private let cloudService = CloudSync()
+    private var cloudService = CloudSync()
     private let cloudQueue = DispatchQueue(label: "com.wshoto.cloud", qos: .utility)
     private var cloudJob: BlockOperation?
     private var nextCloudCheck: DispatchWorkItem?
@@ -189,6 +320,15 @@ final class AppModel: ObservableObject {
     }
 
     private func stopMonitoring() {
+        authorization?.revoke()
+        authorization = nil
+        coordinator?.cancel()
+        if coordinator != nil { busy = false }
+        coordinator = nil
+        scanID = UUID()
+        searchJob?.cancel()
+        searchJob = nil
+        searching = false
         cancelMaintenance()
         liveID = UUID()
         // The pass that was stopped belongs to the library being left; its outcome is not shown.
@@ -199,6 +339,7 @@ final class AppModel: ObservableObject {
         // Another device or library: a list scanned for this one is out of date from now on.
         scannedSources.invalidate()
         cloudJob?.cancel()
+        cloudService = CloudSync()
         cloudJob = nil
         checkingCloud = false
         nextCloudCheck?.cancel()
@@ -263,6 +404,7 @@ final class AppModel: ObservableObject {
     }
 
     func syncNow() {
+        guard !restartingForUpdate else { return }
         guard !choosing, root != nil else { return }
         pull()
         guard consent, !preferences, !handoff, !stopped else { return }
@@ -280,11 +422,12 @@ final class AppModel: ObservableObject {
     }
 
     private func pull(retry: Int = 0) {
-        guard let root, !choosing, !configuring else { return }
+        guard !restartingForUpdate, let root, let identity, !choosing, !configuring, stillOpen() else { return }
         nextLibraryCheck?.cancel()
         nextLibraryCheck = nil
         lastLibraryCheck = Date()
         refresh()
+        guard identity.status == .current else { return }
         if checkingCloud { pendingCloud = true; return }
         nextCloudCheck?.cancel()
         nextCloudCheck = nil
@@ -296,7 +439,7 @@ final class AppModel: ObservableObject {
             guard let job, !job.isCancelled else { return }
             let report = service.check(root: root, deviceID: deviceID, requestDownloads: true, cancelled: { job.isCancelled })
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.liveID == id, !job.isCancelled else { return }
+                guard let self, self.liveID == id, !job.isCancelled, self.stillOpen() else { return }
                 self.cloudJob = nil
                 self.checkingCloud = false
                 self.lastCheck = report.checkedAt
@@ -323,7 +466,7 @@ final class AppModel: ObservableObject {
     }
 
     func resumeMonitoring() {
-        guard !choosing, !preferences, !handoff, !configuring else { return }
+        guard !restartingForUpdate, !choosing, !preferences, !handoff, !configuring else { return }
         if deferredManual && !busy && !stopped { start(sharing: takeDeferredShare()) } else if pendingScan { sourceChanged() }
         foreground()
     }
@@ -335,7 +478,7 @@ final class AppModel: ObservableObject {
     private var cache: LibraryCache?
     private var coordinator: ImportCoordinator?
     private var index: SearchIndex?
-    private var searchJob: DispatchWorkItem?
+    private var searchJob: BlockOperation?
     private var state: LocalStateStore?
     private var configuring = false
     private var refreshing = false
@@ -359,7 +502,7 @@ final class AppModel: ObservableObject {
     private var selectionID = UUID()
     private var temporarySelection: String?
     private var selectionKey: String? {
-        root.map { "sessionChoice." + SHA256Hex.hash(string: $0.standardizedFileURL.path + "\u{0}" + filter) }
+        (identity?.directory ?? root).map { "sessionChoice." + SHA256Hex.hash(string: $0.standardizedFileURL.path + "\u{0}" + filter) }
     }
     private var filteredView: Bool { !keyword.isEmpty || days != 0 || !project.isEmpty }
 
@@ -375,7 +518,7 @@ final class AppModel: ObservableObject {
             if selected != nil { loadSelection(nil) }
             return
         }
-        if selected?.id != choice.id || selected?.version != choice.version ||
+        if selected?.id != choice.id || selected?.version != choice.version || selected?.cacheRevision != choice.cacheRevision ||
            (!opening && failedRow != choice && (loaded == nil || loaded?.fallback == true)) {
             loadSelection(choice)
         } else if selected != choice { selected = choice }
@@ -386,7 +529,70 @@ final class AppModel: ObservableObject {
         temporarySelection = nil
         reconcileSelection(reset: true)
     }
-    private var consent: Bool { root.map { UserDefaults.standard.bool(forKey: "import." + SHA256Hex.hash(string: $0.path)) } ?? false }
+    private var identity: LibraryStamp?
+    private var authorization: LibraryAuthorization?
+    private var candidateStamp: LibraryStamp?
+    private var creationParent: LibraryStamp?
+    private var previewID = UUID()
+    private func importKey(_ url: URL) -> String { "import." + SHA256Hex.hash(string: url.path) }
+    private func bindingKey(_ url: URL) -> String { "binding.v1." + SHA256Hex.hash(string: url.standardizedFileURL.path) }
+    private func savedStamp(_ url: URL) -> LibraryStamp? {
+        guard let data = UserDefaults.standard.data(forKey: bindingKey(url)),
+              let value = try? JSONDecoder().decode(LibraryStamp.self, from: data), value.belongs(to: url) else { return nil }
+        return value
+    }
+    private var consent: Bool {
+        guard authorization != nil, let root else { return false }
+        return UserDefaults.standard.bool(forKey: importKey(root))
+    }
+
+    // A missing root or an evicted identity file is an outage. A different
+    // folder or ID ends this opening, including all its queued callbacks.
+    @discardableResult
+    private func stillOpen() -> Bool {
+        guard let identity else { return false }
+        if identity.status != .replaced { return true }
+        requireConfirmation()
+        return false
+    }
+
+    private func requireConfirmation() {
+        if let root { UserDefaults.standard.set(false, forKey: importKey(root)) }
+        readyDirectory = nil
+        choosing = true
+        stopMonitoring()
+        refreshID = UUID()
+        refreshing = false
+        pendingRefresh = false
+        configuring = false
+        previewID = UUID()
+        candidate = nil
+        preview = nil
+        beforeConfirmation = nil
+        identity = nil
+        root = nil
+        keyword = ""
+        project = ""
+        filter = ""
+        exclusions = ""
+        settings = LocalSettings()
+        state = nil
+        cache = nil
+        index = nil
+        indexed = false
+        preferences = false
+        memoryPresented = false
+        loadSelection(nil)
+        summaries = []
+        setDeviceSources([], complete: true)
+        hits = []
+        readingPositions = [:]
+        progress = ImportProgress()
+        cloudReport = nil
+        libraryCheck = nil
+        stopped = true
+        hint = "此位置的资料库已更换，已停止归档和记忆服务。请重新选择资料库并确认。"
+    }
     private let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
     var cloud: URL { home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs") }
     static func cloudLibrary(in cloud: URL, current: URL?) -> URL {
@@ -398,17 +604,32 @@ final class AppModel: ObservableObject {
     var target: AgentKind { choices ?? (selected?.agent).flatMap { AgentKind.continuationTargets.contains($0) ? $0 : nil } ?? .workbuddy }
     var range: HistoryRange { settings.historyRange }
     var filtered: [SessionSummary] {
-        summaries.filter { row in
+        // Use one cutoff for the whole list, even if the pass crosses a second boundary.
+        let cutoff = days > 0 ? Calendar.current.date(byAdding: .day, value: -days, to: Date()) : nil
+        return summaries.filter { row in
             if !filter.isEmpty && filter != row.deviceID && filter != row.deviceID + row.agent.rawValue { return false }
             if !project.isEmpty && row.project != project { return false }
-            if days > 0 && (row.lastMessageAt ?? .distantPast) < Calendar.current.date(byAdding: .day, value: -days, to: Date())! { return false }
+            if let cutoff, (row.lastMessageAt ?? .distantPast) < cutoff { return false }
             return keyword.isEmpty || row.title.localizedCaseInsensitiveContains(keyword) || byFolder[row.id] != nil
         }
     }
 
     func restore() {
-        guard !smoke, root == nil, let path = UserDefaults.standard.string(forKey: "libraryRoot") else { return }
-        configure(URL(fileURLWithPath: path), restoring: true)
+        guard !restartingForUpdate, !smoke, root == nil, let path = UserDefaults.standard.string(forKey: "libraryRoot") else { return }
+        let url = URL(fileURLWithPath: path)
+        guard let saved = savedStamp(url) else {
+            // A pre-upgrade path alone cannot tell whether the library was
+            // exchanged before the first launch of this version.
+            hint = "请重新选择并确认原资料库，核对本机设置后再开启归档。"
+            return
+        }
+        let local = LocalStateStore(directory: saved.directory.appendingPathComponent(device.id))
+        guard local.isBound(to: saved) else {
+            UserDefaults.standard.set(false, forKey: importKey(url))
+            hint = "本机资料库记录无法核对，请检查设置后重新选择资料库。"
+            return
+        }
+        configure(url, restoring: true, confirmed: saved)
 
     }
 
@@ -422,6 +643,7 @@ final class AppModel: ObservableObject {
     }
 
     func estimate(_ url: URL) {
+        guard !restartingForUpdate else { return }
         let directory = url.resolvingSymlinksInPath().standardizedFileURL
         if url.path.hasPrefix(cloud.path) && !FileManager.default.fileExists(atPath: cloud.path) {
             hint = "iCloud 云盘尚未就绪，请连接后重试或选择本地文件夹。"
@@ -434,17 +656,89 @@ final class AppModel: ObservableObject {
         candidate = directory
         preview = nil
         hint = ""
-        let store = local(directory)
-        if directory != root { settings = store.loadPreferences().settings }
+        previewID = UUID()
+        candidateSource = nil
+        candidateStamp = LibraryLayout.stamp(root: directory)
+        creationParent = nil
+        if savedStamp(directory)?.status == .unavailable {
+            candidateStamp = nil
+            hint = "原资料库暂时无法核对，请检查连接和下载状态后重试。"
+            return
+        }
+        if candidateStamp == nil {
+            var info = stat()
+            guard lstat(directory.path, &info) != 0, errno == ENOENT,
+                  savedStamp(directory) == nil,
+                  let parent = LibraryLayout.stamp(root: directory.deletingLastPathComponent()) else {
+                hint = "资料库暂时无法核对，请检查连接和下载状态后重试。"
+                return
+            }
+            creationParent = parent
+        }
+        let request = previewID
+        let legacy = legacyState(directory)
+        let store = LocalStateStore(directory: candidateStamp?.directory.appendingPathComponent(device.id) ?? legacy)
+        do {
+            let source = try proposal(directory, candidateStamp)
+            // Only a committed local policy counts as a save in the new location.
+            if candidateStamp != nil && !source.legacy { try store.checkBindingPreferences(source.saved) }
+            if source.pending {
+                hint = source.conflict ? "两份进度无法核对。可以仅浏览，请恢复同一资料库的完整进度和读取权限后重试。"
+                    : "无法核对原资料库或旧排除设置。可以仅浏览，请恢复原资料库和这台 Mac 的旧设置后重选。"
+            } else if source.legacy || source.legacyCacheOnly {
+                guard candidateStamp != nil else {
+                    creationParent = nil
+                    hint = "原资料库暂时离线，已保留本机设置和恢复记录，请连接后重试。"
+                    return
+                }
+                hint = source.needsReview
+                    ? "发现恢复的旧版设置。请先选“仅浏览资料库”核对两边的排除项，确认归档时才会合并。"
+                    : source.legacyCacheOnly
+                    ? "仅找到旧版浏览缓存，未找到旧排除设置。如曾设置排除，请先恢复旧设置，或仅浏览并核对排除项后再开启归档。"
+                    : "请核对这是原资料库。仅浏览不会迁移旧记录，保存设置或确认归档时才会沿用旧排除项及进度。"
+            }
+            candidateSource = source
+            settings = source.saved?.settings ?? LocalSettings()
+        } catch {
+            // A source count is still available, but no unverified draft may be saved.
+            saveFailure = Self.saveFailureMessage(error)
+        }
         let task = ImportCoordinator(libraryRoot: directory, home: home, device: device, settings: settings, state: store) { _ in }
         queue.async {
             let result = task.preview()
-            DispatchQueue.main.async { if self.candidate == directory { self.preview = result } }
+            DispatchQueue.main.async { if self.candidate == directory, self.previewID == request { self.preview = result } }
         }
     }
 
-    private func local(_ url: URL) -> LocalStateStore {
-        LocalStateStore(directory: LibraryLayout(root: url).localStateDirectory.appendingPathComponent(device.id))
+    private var candidateSource: LocalStateStore.PreferenceSource?
+    private var loadedPreferences: LibraryPreferences?
+
+    private var displayedSource: LocalStateStore.PreferenceSource?
+    private var reviewedSource: LocalStateStore.PreferenceSource?
+    var confirmingLegacyPolicy: Bool { candidateSource?.legacy == true && candidateSource?.pending == false }
+
+    private func legacyState(_ url: URL) -> URL {
+        LibraryLayout(root: url).legacyDirectory.appendingPathComponent(device.id)
+    }
+
+    private func proposal(_ url: URL, _ stamp: LibraryStamp?) throws -> LocalStateStore.PreferenceSource {
+        let defaults = UserDefaults.standard
+        let unbound = savedStamp(url) == nil
+        let selected = defaults.object(forKey: importKey(url)) != nil || defaults.string(forKey: "libraryRoot") == url.path
+        return try LocalStateStore.preferenceSource(stamp, device: device.id, legacy: legacyState(url),
+            previouslySelected: unbound && selected, previouslyGranted: unbound && defaults.bool(forKey: importKey(url)))
+    }
+
+    // Only a deliberate change of selection or a rejected confirmation
+    // withdraws an old switch. Preview and cancellation leave it untouched.
+    private func withdraw(_ url: URL) {
+        let defaults = UserDefaults.standard
+        let key = importKey(url)
+        guard defaults.object(forKey: key) != nil || defaults.string(forKey: "libraryRoot") == url.path else { return }
+        if savedStamp(url) == nil {
+            LocalStateStore(directory: legacyState(url)).preserveHistory(granted: defaults.bool(forKey: key))
+        }
+        defaults.removeObject(forKey: key)
     }
 
     private var beforeConfirmation: LocalSettings?
@@ -463,35 +757,52 @@ final class AppModel: ObservableObject {
     }
 
     func confirm(_ importing: Bool) {
-        guard let directory = candidate else { return }
-        let key = "import." + SHA256Hex.hash(string: directory.path)
+        guard !restartingForUpdate, let directory = candidate else { return }
+        guard let candidateSource else {
+            withdraw(directory)
+            clearQueuedScans()
+            saveFailure = LocalStateStore.SettingsUnavailable().localizedDescription
+            return
+        }
+        if candidateStamp == nil, importing, let creationParent, creationParent.status == .current {
+            do {
+                guard !candidateSource.pending, try proposal(directory, nil) == candidateSource else {
+                    throw LocalStateStore.SettingsUnavailable()
+                }
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+                candidateStamp = LibraryLayout.stamp(root: directory)
+            } catch { saveFailure = "无法新建资料库或目录已变化，请返回后重新选择。"; return }
+        }
+        guard let confirmed = candidateStamp, confirmed.status == .current, confirmed.belongs(to: directory) else {
+            saveFailure = "资料库已变化或暂时不可用，请返回后重新选择并确认。"
+            return
+        }
         var committed: LibraryPreferences?
         if importing {
             do {
-                // loadPreferences falls back to defaults even for unreadable files.
-                // Only a missing file is safe to initialize during a write.
-                let folder = LibraryLayout(root: directory).localStateDirectory.appendingPathComponent(device.id)
-                var prefs: LibraryPreferences
-                do {
-                    let data = try Data(contentsOf: folder.appendingPathComponent("settings.json"))
-                    prefs = try JSONDecoder().decode(LibraryPreferences.self, from: data)
-                } catch CocoaError.fileReadNoSuchFile {
-                    prefs = LibraryPreferences(deviceNameOverride: nil)
-                }
+                guard !candidateSource.pending, !candidateSource.needsReview || reviewedSource == candidateSource,
+                      try proposal(directory, confirmed) == candidateSource else { throw LocalStateStore.SettingsUnavailable() }
+                let store = try LocalStateStore.commit(confirmed, device: device.id, legacy: legacyState(directory), preview: candidateSource)
+                // A failed save may be retried after a completed migration.
+                self.candidateSource = try LocalStateStore.preferenceSource(confirmed, device: device.id, legacy: legacyState(directory))
+                let saved = try store.savedPreferences()
+                guard saved == candidateSource.saved else { throw LocalStateStore.SettingsUnavailable() }
+                try store.checkBindingPreferences(saved)
+                var prefs = saved ?? LibraryPreferences(deviceNameOverride: nil)
                 prefs.settings.autoScanOnLaunch = settings.autoScanOnLaunch
                 prefs.settings.historyRange = settings.historyRange
-                prefs.settings.rollingRetention = true
+                if saved == nil || saved?.settings.historyRange != settings.historyRange { prefs.settings.rollingRetention = true }
                 prefs.settings.includeAutomations = settings.includeAutomations
                 prefs.settings.includeSubagents = settings.includeSubagents
                 prefs.didResetRange = false
                 #if DEBUG
                 if let confirmationWriteError { throw confirmationWriteError }
                 #endif
-                try LocalStateStore(directory: folder).savePreferences(prefs)
+                try store.savePreferences(prefs, replacing: saved)
                 committed = prefs
             } catch {
                 // A previously authorized destination must not restart with its old range.
-                UserDefaults.standard.removeObject(forKey: key)
+                withdraw(directory)
                 clearQueuedScans()
                 saveFailure = Self.saveFailureMessage(error)
                 return
@@ -499,17 +810,62 @@ final class AppModel: ObservableObject {
         }
         beforeConfirmation = nil
         saveFailure = ""
-        UserDefaults.standard.set(importing, forKey: key)
-        configure(directory, committed: committed)
-        if importing { start() }
+        guard confirmed.status == .current else { saveFailure = "资料库已变化，请重新选择。"; return }
+        configure(directory, committed: committed, confirmed: confirmed, grant: importing)
+        if importing, identity == confirmed, !choosing { start() }
     }
 
     private func configure(_ url: URL, restoring: Bool = false, persist: Bool = true,
-                           committed: LibraryPreferences? = nil) {
+                           committed: LibraryPreferences? = nil, confirmed: LibraryStamp? = nil, grant: Bool? = nil) {
+        guard let stamp = confirmed ?? LibraryLayout.stamp(root: url), stamp.belongs(to: url),
+              stamp.status != .replaced else {
+            UserDefaults.standard.set(false, forKey: importKey(url))
+            requireConfirmation()
+            return
+        }
+        let store: LocalStateStore
+        let loaded: LibraryPreferences?
+        do {
+            let source = try persist ? proposal(url, stamp)
+                : LocalStateStore.preferenceSource(stamp, device: device.id, legacy: legacyState(url))
+            if grant == false, source != candidateSource { throw LocalStateStore.SettingsUnavailable() }
+            if let committed, committed != source.saved || source.legacy || source.pending { throw LocalStateStore.SettingsUnavailable() }
+            store = try LocalStateStore.browse(stamp, device: device.id, source: source)
+            loaded = source.saved
+            if persist { try store.checkBindingPreferences(try store.savedPreferences()) }
+            displayedSource = source
+            reviewedSource = grant == false && source.legacy && !source.pending ? source : nil
+        } catch {
+            if !restoring { withdraw(url) }
+            saveFailure = Self.saveFailureMessage(error)
+            hint = saveFailure
+            return
+        }
+        let previous = savedStamp(url)
+        let verifiedSettings = loaded != nil && !store.awaitingPolicy && displayedSource?.legacy != true
+        let requested = grant ?? ((previous == stamp || previous == nil && !restoring)
+            && UserDefaults.standard.bool(forKey: importKey(url)))
+        let legacyBrowse = !verifiedSettings && store.fromLegacyBrowser
+        let allowed = requested && (verifiedSettings || !persist)
         readyDirectory = nil
         memory.setDirectory(nil)
         stopMonitoring()
+        identity = stamp
+        authorization = allowed ? LibraryAuthorization(stamp, confirmed: loaded) : nil
+        let defaults = UserDefaults.standard
+        if !restoring {
+            if persist { withdraw(url) }
+            if !store.awaitingPolicy {
+                defaults.set(try? JSONEncoder().encode(stamp), forKey: bindingKey(url))
+            }
+            defaults.set(allowed, forKey: importKey(url))
+        } else if requested && !allowed {
+            defaults.set(false, forKey: importKey(url))
+        }
         monitoring = persist
+        hint = requested && !allowed ? "请核对本机设置后再启用归档。" : ""
+        libraryCheck = nil
+        readingPositions = [:]
         stopped = false
         lastCheck = nil
         cloudReport = nil
@@ -531,8 +887,11 @@ final class AppModel: ObservableObject {
         loadSelection(nil)
         summaries = []
         choosing = false
-        state = local(url)
-        if let prefs = committed ?? state?.loadPreferences() {
+        state = store
+        loadedPreferences = loaded
+        candidateSource = nil
+        do {
+            let prefs = loaded ?? LibraryPreferences(deviceNameOverride: nil)
             settings = prefs.settings
             device.name = prefs.deviceNameOverride ?? DeviceIdentityResolver.current().name
             name = device.name
@@ -543,16 +902,16 @@ final class AppModel: ObservableObject {
         lastSavedName = name
         lastSavedDeviceName = device.name
         lastSavedExclusions = exclusions
-        if persist { UserDefaults.standard.set(url.path, forKey: "libraryRoot") }
-        let directory = LibraryLayout(root: url).localStateDirectory.appendingPathComponent(device.id)
+        if persist && !restoring && !store.awaitingPolicy { UserDefaults.standard.set(url.path, forKey: "libraryRoot") }
+        let directory = store.directory
         configuring = true
         refreshing = false
         pendingRefresh = false
         cache = nil
         index = nil
-        devices = []
+        setDeviceSources([], complete: true)
         hits = []
-        offline = false
+        offline = stamp.status != .current
         indexed = false
         refreshID = UUID()
         let request = refreshID, generation = liveID
@@ -561,13 +920,13 @@ final class AppModel: ObservableObject {
             let rows = try? storage?.snapshot()
             let database = try? SearchIndex(url: directory.appendingPathComponent("index-visible-102.sqlite"))
             DispatchQueue.main.async {
-                guard self.root == url, self.refreshID == request else { return }
+                guard self.root == url, self.refreshID == request, self.stillOpen() else { return }
                 self.configuring = false
                 self.cache = storage
                 self.index = database
-                if storage != nil && database != nil {
+                if storage != nil && database != nil && store.canOfferConnector {
                     self.readyDirectory = directory
-                    if !self.choosing { self.memory.setDirectory(directory) }
+                    if !self.choosing { self.memory.setDirectory(directory, deferUntilRequested: legacyBrowse) }
                 }
                 if let rows, !rows.isEmpty { self.publish(rows) }
                 self.search()
@@ -591,9 +950,9 @@ final class AppModel: ObservableObject {
                 self.pull()
             }
             if restoring {
-                let connected = FileManager.default.fileExists(atPath: url.path)
+                let connected = stamp.status == .current
                 DispatchQueue.main.async {
-                    guard self.root == url, self.liveID == generation else { return }
+                    guard self.root == url, self.liveID == generation, self.stillOpen() else { return }
                     self.offline = !connected
                     if !connected { self.hint = "资料库暂时离线，正在显示本机记录。连接后可刷新。" }
                     else if self.consent && self.settings.autoScanOnLaunch { self.start() }
@@ -607,20 +966,48 @@ final class AppModel: ObservableObject {
     /// disk. The reason names what the user can act on; anything else reads as one plain line.
     @discardableResult
     func save() -> Bool {
-        guard let state else { return false }
+        guard let state, stillOpen() else { return false }
         // The caller has already applied its draft to the model. Keep what the model showed
         // before, from memory: the file is exactly what may be unreadable right now.
         let keptSettings = lastSavedSettings ?? settings
         let keptName = lastSavedName ?? name
         let keptDeviceName = lastSavedDeviceName ?? device.name
         let keptExclusions = lastSavedExclusions ?? exclusions
-        var prefs = state.loadPreferences()
+        var prefs: LibraryPreferences
+        let writable: LocalStateStore
+        do {
+            guard let identity, let root, let source = displayedSource, !source.pending,
+                  try proposal(root, identity) == source else { throw LocalStateStore.SettingsUnavailable() }
+            if source.legacy || (source.saved == nil && state.fromLegacyBrowser) {
+                guard settings != keptSettings || name != keptName || exclusions != keptExclusions else {
+                    throw LocalStateStore.SettingsUnavailable()
+                }
+            }
+            writable = try LocalStateStore.commit(identity, device: device.id, legacy: legacyState(root), preview: source)
+            let saved = try writable.savedPreferences()
+            guard saved == loadedPreferences else { throw LocalStateStore.SettingsUnavailable() }
+            try writable.checkPolicy()
+            prefs = saved ?? LibraryPreferences(deviceNameOverride: nil)
+        }
+        catch {
+            settings = keptSettings
+            name = keptName
+            exclusions = keptExclusions
+            saveFailure = Self.saveFailureMessage(error)
+            return false
+        }
         if prefs.settings != settings { shownCleanup = false; progress = ImportProgress() }
         prefs.settings = settings
         let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if !value.isEmpty && value != device.name { device.name = value; prefs.deviceNameOverride = value }
         prefs.excludedProjectPaths = exclusions.split(separator: "\n").map(String.init)
-        do { try state.savePreferences(prefs) } catch {
+        do {
+            try writable.savePreferences(prefs, replacing: loadedPreferences)
+            self.state = writable
+            loadedPreferences = prefs
+            if let root { displayedSource = try proposal(root, identity) }
+            reviewedSource = nil
+        } catch {
             settings = keptSettings
             device.name = keptDeviceName
             name = keptName
@@ -629,6 +1016,10 @@ final class AppModel: ObservableObject {
             return false
         }
         cancelMaintenance()
+        if let authorization, let identity {
+            authorization.revoke()
+            self.authorization = LibraryAuthorization(identity, confirmed: prefs)
+        }
         lastSavedSettings = settings
         lastSavedName = name
         lastSavedDeviceName = device.name
@@ -646,6 +1037,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var saveFailure = ""
 
     static func saveFailureMessage(_ error: Error) -> String {
+        if error is LocalStateStore.SettingsUnavailable || error is LocalStateStore.JournalUnavailable { return error.localizedDescription }
         let ns = error as NSError
         switch ns.domain {
         case NSCocoaErrorDomain:
@@ -664,6 +1056,7 @@ final class AppModel: ObservableObject {
     }
 
     func scanAction() {
+        guard !restartingForUpdate else { return }
         guard let root else { return }
         if consent {
             stopped = false
@@ -679,7 +1072,8 @@ final class AppModel: ObservableObject {
     // With `sharing`, the scan this check makes is kept for the import that follows it on the
     // same queue; the check then counts that list instead of scanning a second time.
     private func prepareLibrary(explicit: Bool, sharing: UUID? = nil) {
-        guard let root, let state, !configuring else { return }
+        guard !restartingForUpdate, let root, let state, let identity, !configuring, stillOpen() else { return }
+        let grant = stopped ? nil : authorization
         if !explicit, let prepared = preparedLibrary, prepared.root == root, prepared.device == device.id { return }
         let id = liveID, device = self.device, settings = self.settings, consent = self.consent, offline = self.offline
         let scanned = scannedSources
@@ -691,12 +1085,12 @@ final class AppModel: ObservableObject {
             // scanned nothing, so nothing is handed to the import either: a list is kept only
             // when it was really scanned, and the import scans for itself whenever none is.
             let epoch = scanned.currentEpoch()
-            let usable = LibraryRepair.structureValid(root: root, home: self.home)
+            let usable = identity.status == .current && LibraryRepair.structureValid(root: root, home: self.home)
             // The identity of the library folder as it stands while the scan is made: the list
             // is bound to it, so a library swapped at the same path after this (another folder,
             // or the same folder under another library id) is not handed a list that describes
             // the one it replaced.
-            let library = usable ? LibraryLayout.stamp(root: root) : nil
+            let library = usable ? identity : nil
             let list = sharing != nil && !offline && library != nil
                 ? ImportCoordinator.importableSources(home: self.home) : nil
             // Kept with the epoch the scan started in and the library it was scanned for: a
@@ -704,15 +1098,21 @@ final class AppModel: ObservableObject {
             // and the import will not take it.
             if let sharing, let list, let library { scanned.keep(sharing, list, epoch: epoch, library: library) }
             var report = LibraryRepair.inspect(root: root, home: self.home, device: device, settings: settings,
-                                               hasConsent: consent, offline: offline, state: state,
-                                               sourceCount: list?.count ?? ((offline || !usable) ? 0 : nil))
+                                               hasConsent: consent && usable, offline: offline || !usable, state: state,
+                                               sourceCount: list?.count ?? ((offline || !usable) ? 0 : nil), rebuildMissing: explicit)
             // apply writes nothing unless inspect saw consent and a connected library.
-            try? LibraryRepair.apply(&report, root: root, home: self.home, device: device, state: state)
-            let result = report
+            var failure: String?
+            if let grant, grant.valid {
+                do { try LibraryRepair.apply(&report, root: root, home: self.home, device: device, state: state, authorization: grant) }
+                catch { failure = error.localizedDescription }
+            }
+            let result = report, issue = failure
             DispatchQueue.main.async {
-                guard self.liveID == id, self.root == root else { return }
+                guard self.liveID == id, self.root == root, self.stillOpen() else { return }
                 self.preparingLibrary = false
+                guard grant === self.authorization else { return }
                 self.libraryCheck = result.summary
+                if let issue { self.setPassHint(issue); return }
                 if result.structureValid { self.preparedLibrary = (root, device.id) }
                 if explicit || !result.summary.note.isEmpty { self.setPassHint(result.summary.note) }
             }
@@ -720,7 +1120,7 @@ final class AppModel: ObservableObject {
     }
 
     func start(sharing: UUID? = nil) {
-        guard let root, let state, consent, !busy, !choosing, !offline else {
+        guard !restartingForUpdate, let root, let state, let identity, let authorization, consent, !busy, !choosing, !offline, stillOpen() else {
             // Nothing will import after this tap, so the scan made for it is not kept.
             if sharing != nil { scannedSources.drop() }
             return
@@ -742,8 +1142,8 @@ final class AppModel: ObservableObject {
         setPassHint("")
         let device = self.device, settings = self.settings, home = self.home
         let consent = self.consent, offline = self.offline
-        let task = ImportCoordinator(libraryRoot: root, home: home, device: device, settings: settings, state: state) { [weak self] result in
-            Task { @MainActor [weak self] in guard self?.scanID == generation, self?.busy == true else { return }; self?.shownCleanup = false; self?.progress = result }
+        let task = ImportCoordinator(libraryRoot: root, home: home, device: device, settings: settings, state: state, authorization: authorization) { [weak self] result in
+            Task { @MainActor [weak self] in guard self?.scanID == generation, self?.busy == true, self?.stillOpen() == true else { return }; self?.shownCleanup = false; self?.progress = result }
         }
         coordinator = task
         queue.async {
@@ -753,8 +1153,8 @@ final class AppModel: ObservableObject {
             // directory (device and inode), under the same library id. A library moved away
             // since the check, or replaced at the same path by another folder or another id,
             // is not the one the list describes, and a list is never used for it.
-            let usable = LibraryRepair.structureValid(root: root, home: home)
-            let library = usable ? LibraryLayout.stamp(root: root) : nil
+            let usable = authorization.valid && LibraryRepair.structureValid(root: root, home: home)
+            let library = usable ? identity : nil
             if !usable { self.scannedSources.invalidate() }
             // A list is used only if it is still the one scanned for this pass, it was scanned
             // a moment ago for the pass right behind it, nothing has said the sources changed
@@ -769,15 +1169,17 @@ final class AppModel: ObservableObject {
             // nothing is written into a path that is not the library.
             guard usable else {
                 DispatchQueue.main.async {
-                    guard self.scanID == generation else { return }
+                    guard self.scanID == generation, self.stillOpen() else { return }
                     self.busy = false
                     self.coordinator = nil
                     // The request is kept, not dropped: it stays the one deferred pass, and
                     // the refresh that finds the library again (it sets offline while the
                     // folder is away and starts the deferred pass on reconnect) runs it then,
                     // scanning for itself. Nothing is written while the folder is away.
-                    self.deferredManual = true
+                    guard !self.stopped, self.authorization === authorization else { return }
+                    self.deferredManual = identity.status == .unavailable
                     self.deferredShare = nil
+                    if !self.deferredManual { self.hint = "资料库不可写，请检查目录和访问权限。" }
                     self.pull()
                 }
                 return
@@ -787,16 +1189,17 @@ final class AppModel: ObservableObject {
             // that after the run, so read it here rather than clearing the hint. It counts the
             // sources this run scanned, not the disk a moment later; a library that could not
             // be checked still reports none, as the check itself does.
-            let note = final.failedSessions.first ?? (final.importedThisRun + final.updatedThisRun == 0
+            let note = final.failedSessions.first ?? (authorization.valid && final.importedThisRun + final.updatedThisRun == 0
                 ? LibraryRepair.inspect(root: root, home: home, device: device, settings: settings,
                                         hasConsent: consent, offline: offline, state: state,
-                                        sourceCount: offline || !LibraryRepair.structureValid(root: root, home: home) ? 0 : final.totalSessions).summary.note : "")
+                                        sourceCount: offline || !LibraryRepair.structureValid(root: root, home: home) ? 0 : final.totalSessions, rebuildMissing: false).summary.note : "")
             DispatchQueue.main.async {
-                guard self.scanID == generation else { return }
+                guard self.scanID == generation, self.stillOpen() else { return }
                 self.shownCleanup = false
                 self.progress = final
                 self.busy = false
                 self.coordinator = nil
+                if identity.status != .current { self.refresh(); return }
                 self.setPassHint(note)
                 if final.expiredCount + final.removedCopies + final.importedThisRun + final.updatedThisRun > 0 || self.summaries.isEmpty { self.libraryChanged() }
                 // A request still owned by configure's completion runs after the explicit
@@ -812,10 +1215,10 @@ final class AppModel: ObservableObject {
     /// version its pointer names, whatever the settings are, and, when the settings ask for
     /// it, expires old sessions and clears archived copies.
     func cleanSavedArchive() {
-        guard let root, let state, consent, !busy, !offline, !choosing, !configuring, !handoff,
+        guard !restartingForUpdate, let root, let state, let authorization, consent, !busy, !offline, !choosing, !configuring, !handoff, stillOpen(),
               maintenance == nil else { return }
         let task = ImportCoordinator(libraryRoot: root, home: home, device: device,
-                                     settings: settings, state: state) { _ in }
+                                     settings: settings, state: state, authorization: authorization) { _ in }
         maintenance = task
         cancelledMaintenance = nil
         let id = liveID
@@ -825,7 +1228,7 @@ final class AppModel: ObservableObject {
                 // The pass is shown when it is the one running, or the one this Mac asked to
                 // stop (it stopped, and that is its outcome); not when the library or the
                 // device was switched while it ran, which is the same as never having asked.
-                guard self.liveID == id, self.maintenance === task || self.cancelledMaintenance === task else { return }
+                guard self.liveID == id, self.maintenance === task || self.cancelledMaintenance === task, self.stillOpen() else { return }
                 self.maintenance = nil
                 self.cancelledMaintenance = nil
                 // The panel shows one pass at a time. A standalone cleanup replaces every
@@ -887,6 +1290,10 @@ final class AppModel: ObservableObject {
         cancelMaintenance()
         stopped = true
         clearQueuedScans()
+        if let identity, let authorization {
+            authorization.revoke()
+            self.authorization = LibraryAuthorization(identity, confirmed: loadedPreferences)
+        }
         coordinator?.cancel()
     }
 
@@ -904,21 +1311,30 @@ final class AppModel: ObservableObject {
         changeFilter(parent?.id ?? "")
     }
 
+    // A missing device record doesn't erase this library's cached conversations.
+    // An incomplete listing also can't disprove a previously seen empty device.
+    private func setDeviceSources(_ records: [DeviceRecord], complete: Bool) {
+        let listed = Set(records.map(\.id))
+        var next = records
+        if !complete { next += devices.filter { !listed.contains($0.id) } }
+        var seen = Set(next.map(\.id))
+        for (id, name) in rowDeviceNames where seen.insert(id).inserted {
+            next.append(DeviceRecord(id: id, name: name, firstSeenAt: .distantPast,
+                                     lastWriteAt: .distantPast, appVersion: ""))
+        }
+        cachedDeviceIDs = seen.subtracting(listed)
+        deviceListIncomplete = !complete
+        devices = cachedDeviceIDs.isEmpty ? records : next.sorted { $0.name < $1.name }
+    }
+
     private func publish(_ rows: [SessionSummary]) {
         summaries = rows
-        if devices.isEmpty {
-            var seen = Set<String>()
-            devices = rows.compactMap { item in
-                guard seen.insert(item.deviceID).inserted else { return nil }
-                return DeviceRecord(id: item.deviceID, name: item.deviceName, firstSeenAt: .distantPast,
-                                    lastWriteAt: .distantPast, appVersion: "")
-            }
-        }
+        if devices.isEmpty && !rows.isEmpty { setDeviceSources([], complete: false) }
         reconcileSelection()
     }
 
     func refresh() {
-        guard let root else { return }
+        guard !restartingForUpdate, let root, let identity, stillOpen() else { return }
         if configuring { return }
         if refreshing { pendingRefresh = true; return }
         refreshing = true
@@ -926,13 +1342,14 @@ final class AppModel: ObservableObject {
         let request = UUID()
         refreshID = request
         let database = index, storage = cache
+        let previous = storage == nil || database == nil ? summaries : []
         if summaries.isEmpty { indexed = false }
         refreshQueue.async {
-            let connected = FileManager.default.fileExists(atPath: root.path)
-            let devices = connected ? reader.devices() : []
+            let connected = identity.status == .current
+            let listing = connected ? reader.deviceListing() : nil
             let update: ([SessionSummary]) -> Void = { rows in
                 DispatchQueue.main.async {
-                    guard self.refreshID == request else { return }
+                    guard self.refreshID == request, self.stillOpen() else { return }
                     self.publish(rows)
                     if !self.keyword.isEmpty { self.search() }
                 }
@@ -944,10 +1361,17 @@ final class AppModel: ObservableObject {
                     catch { failure = true }
                 } else {
                     let rows = reader.summaries()
-                    update(rows)
+                    if let listing, !listing.complete && !previous.isEmpty {
+                        // Without a working cache/index, retain only missing sources in the UI.
+                        // The index still receives only the newly read rows below.
+                        let present = Set(listing.records.map(\.id)).union(rows.map(\.deviceID))
+                        let kept = previous.filter { !present.contains($0.deviceID) }
+                        update((rows + kept).sorted { ($0.lastMessageAt ?? .distantPast) > ($1.lastMessageAt ?? .distantPast) })
+                    } else { update(rows) }
                     if let database {
                         for row in rows {
-                            guard let value = try? reader.load(sessionFolder: row.folder) else { continue }
+                            guard identity.status == .current, let value = try? reader.load(sessionFolder: row.folder),
+                                  identity.status == .current else { continue }
                             try? database.replace(session: value.session, deviceID: row.deviceID, folderPath: row.id)
                         }
                     }
@@ -955,8 +1379,10 @@ final class AppModel: ObservableObject {
             }
             let failed = failure
             DispatchQueue.main.async {
-                guard self.refreshID == request else { return }
-                if !devices.isEmpty { self.devices = devices }
+                guard self.refreshID == request, self.stillOpen() else { return }
+                if let listing, !failed || !listing.complete || !listing.records.isEmpty {
+                    self.setDeviceSources(listing.records, complete: listing.complete)
+                }
                 if failed { self.hint = "刷新未完成，已保留本机记录。请检查资料库连接。" }
                 else if self.offline { self.hint = "" }
                 let reconnected = self.offline && connected
@@ -968,7 +1394,7 @@ final class AppModel: ObservableObject {
                             (reconnected || self.deferredManual) && !self.stopped && !self.preferences && !self.handoff {
                     if self.deferredManual || self.settings.autoScanOnLaunch { self.start() }
                 }
-                if !failed && !self.pendingRefresh { self.reconcileSource() }
+                if !failed && !self.pendingRefresh && !self.deviceListIncomplete { self.reconcileSource() }
                 self.indexed = true
                 self.refreshing = false
                 self.search()
@@ -982,6 +1408,7 @@ final class AppModel: ObservableObject {
 
     func search() {
         searchJob?.cancel()
+        searchJob = nil
         if keyword != lastQuery {
             lastQuery = keyword
             hits = []
@@ -993,20 +1420,25 @@ final class AppModel: ObservableObject {
         guard let index, !keyword.isEmpty else { hits = []; return }
         searching = true
         let text = keyword
-        let task = DispatchWorkItem {
-            let hits = try? index.search(SearchQuery(text: text), limit: 1000)
-            DispatchQueue.main.async {
-                if self.index === index && self.keyword == text {
-                    self.searching = false
-                    self.titleOnly = hits == nil
-                    self.hits = hits ?? []
-                    self.reconcileSelection()
-                    if let id = self.selected?.id, let target = self.byFolder[id]?.messageID { self.jump = target }
-                }
+        let task = BlockOperation()
+        task.addExecutionBlock { [weak self, weak task] in
+            guard let task, !task.isCancelled else { return }
+            let hits = try? index.search(SearchQuery(text: text), limit: 1000, cancellation: task)
+            guard !task.isCancelled else { return }
+            DispatchQueue.main.async { [weak self] in
+                // A refresh or A → B → A can reuse both the index and the text.
+                guard let self, self.searchJob === task, !task.isCancelled,
+                      self.index === index, self.keyword == text, self.stillOpen() else { return }
+                self.searchJob = nil
+                self.searching = false
+                self.titleOnly = hits == nil
+                self.hits = hits ?? []
+                self.reconcileSelection()
+                if let id = self.selected?.id, let target = self.byFolder[id]?.messageID { self.jump = target }
             }
         }
         searchJob = task
-        queryQueue.asyncAfter(deadline: .now() + 0.2, execute: task)
+        queryQueue.asyncAfter(deadline: .now() + 0.2) { [weak task] in task?.start() }
     }
 
     func changeFilter(_ value: String) {
@@ -1031,12 +1463,12 @@ final class AppModel: ObservableObject {
         targetStatus = ""
         needsAccess = false
         handoff = false
-        let changed = selected?.id != row?.id
+        let changed = selected?.id != row?.id || selected?.cacheRevision != row?.cacheRevision
         selected = row
         if changed || row == nil { loaded = nil; jump = nil }
         opening = row != nil && root != nil
         guard let row, let root else { return }
-        let request = selectionID, storage = cache
+        let request = selectionID, storage = cache, stamp = identity
         let reader = ArchiveReader(layout: LibraryLayout(root: root))
         let op = BlockOperation()
         let timeout = DispatchWorkItem { [weak self, weak op] in
@@ -1059,17 +1491,17 @@ final class AppModel: ObservableObject {
             hook?(row)
             #endif
             guard !op.isCancelled else { return }
-            if download { reader.download(row.folder) }
+            if download && stamp?.status == .current { reader.download(row.folder) }
             guard !op.isCancelled else { return }
             let cached = download ? nil : try? storage?.load(row)
             guard !op.isCancelled else { return }
             // On a cache miss the transcript is read first and shown at once;
             // the reader file table then verifies each optional file in the
             // background, so a 50 MB artifact never holds up the conversation.
-            let result = cached ?? (try? reader.loadTranscriptFirst(sessionFolder: row.folder))
+            let result = cached ?? (stamp?.status == .unavailable ? nil : try? reader.loadTranscriptFirst(sessionFolder: row.folder))
             guard !op.isCancelled else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self, request == self.selectionID, self.root == root else { return }
+                guard let self, request == self.selectionID, self.root == root, self.identity == stamp, stamp == nil || self.stillOpen() else { return }
                 self.deadline?.cancel()
                 self.deadline = nil
                 self.opening = false
@@ -1086,12 +1518,18 @@ final class AppModel: ObservableObject {
     }
 
     func approve(_ item: AttachmentRef) {
-        guard let state, !busy, selected?.deviceID == device.id else { return }
+        guard let state, stillOpen(), !busy, selected?.deviceID == device.id else { return }
         let panel = NSOpenPanel()
         panel.message = "请选择原附件「\(item.name)」。确认内容可以上传后，管家将按原路径和文件内容核对。支持 PNG、JPEG、PDF 和无凭据的纯文本。"
         panel.prompt = "确认归档"
-        if panel.runModal() == .OK, let url = panel.url {
-            do { try state.approve(item, at: url); scanAction() }
+        if panel.runModal() == .OK, let url = panel.url, self.state === state, stillOpen() {
+            do {
+                guard try state.savedPreferences() == loadedPreferences else { throw LocalStateStore.SettingsUnavailable() }
+                try state.checkPolicy()
+                try state.approve(item, at: url)
+                scanAction()
+            }
+            catch is LocalStateStore.SettingsUnavailable { hint = LocalStateStore.SettingsUnavailable().localizedDescription }
             catch { hint = "附件不符合归档条件。请检查名称、文件类型和大小。" }
         }
     }
@@ -1111,7 +1549,7 @@ final class AppModel: ObservableObject {
         if offline { return "资料库离线" }
         return settings.autoScanOnLaunch ? "自动归档" : "手动归档"
     }
-    var canArchive: Bool { consent }
+    var canArchive: Bool { consent && !progress.settingsUnavailable && identity?.status != .replaced }
 
     func followSource() {
         guard !handoff else { return }
@@ -1123,20 +1561,38 @@ final class AppModel: ObservableObject {
 
     // 可逆地改为仅浏览：只撤本机对当前库的授权，保留记录、监听、手动检查与下载。
     func setBrowseOnly() {
+        // A running import has an owner we can synchronously revoke. Do not
+        // release another busy operation's UI lock or interrupt a handoff.
+        guard let root, !handoff, !busy || coordinator != nil else { return }
         cancelMaintenance()
-        guard let root, !busy, !handoff else { return }
+        authorization?.revoke()
+        authorization = nil
+        coordinator?.cancel()
+        coordinator = nil
+        scanID = UUID()
+        busy = false
         stopped = true
         clearQueuedScans()
-        UserDefaults.standard.set(false, forKey: "import." + SHA256Hex.hash(string: root.path))
+        UserDefaults.standard.set(false, forKey: importKey(root))
     }
 
     private var continuationID = UUID()
+
+    private func handoffAvailable() -> Bool {
+        guard let identity, stillOpen() else { return false }
+        guard identity.status == .current else {
+            targetStatus = "资料库离线或尚未下载，请连接并刷新后重试。"
+            return false
+        }
+        return true
+    }
 
     func continueDialog(paste: Bool = true, copyOnly: Bool = false) {
         guard !handoff else { return }
         guard !opening, let root, let selected, let loaded else {
             targetStatus = "请先下载完整档案后重试。"; return
         }
+        guard handoffAvailable() else { return }
         let token = UUID()
         continuationID = token
         #if DEBUG
@@ -1157,7 +1613,7 @@ final class AppModel: ObservableObject {
                 let valid = {
                     self.selectionID == request && self.continuationID == token && self.handoff
                         && self.target == agent && self.root == root && self.loaded?.directory == loaded.directory
-                        && !self.choosing && !self.preferences
+                        && !self.choosing && !self.preferences && self.handoffAvailable()
                 }
                 guard valid() else { self.handoff = false; return }
                 guard let current, current.directory == loaded.directory, current.session == loaded.session,
@@ -1215,9 +1671,10 @@ final class AppModel: ObservableObject {
     var idleForTest: Bool { !refreshing && !checkingCloud && !configuring }
     func testHandoff(_ active: Bool) { handoff = active }
     func testNeedsAccess(_ needed: Bool) { needsAccess = needed }
-    func showReport(_ report: CloudReport) {
+    func showReport(_ report: CloudReport?) {
         cloudReport = report
-        lastCheck = report.checkedAt
+        lastCheck = report?.checkedAt
+        if report == nil { libraryCheck = nil }
     }
     func testOpen(_ folder: URL, delay: DispatchSemaphore?) {
         if let delay {

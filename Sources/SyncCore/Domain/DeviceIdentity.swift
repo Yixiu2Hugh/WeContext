@@ -40,8 +40,18 @@ public enum DeviceIdentityResolver {
 }
 
 public enum SHA256Hex {
+    private static let hex = Array("0123456789abcdef".utf8)
+
     public static func hash(data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        // Archive fingerprints and cache filenames use the same 64 lowercase ASCII bytes.
+        let digest = SHA256.hash(data: data)
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(SHA256.Digest.byteCount * 2)
+        for value in digest {
+            bytes.append(hex[Int(value >> 4)])
+            bytes.append(hex[Int(value & 0x0f)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public static func hash(string: String) -> String { hash(data: Data(string.utf8)) }

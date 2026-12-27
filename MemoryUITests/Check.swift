@@ -143,10 +143,17 @@ private final class FixtureServer: MemoryServing {
         model.testOpen(fresh, delay: nil)
         check(!access.running && server.events.last! == nil, "stop before switch")
         wait { model.idleForTest }
+        check(!access.running && !access.enabled && server.events.last! == nil, "new library requires independent consent")
+        let prior = LibraryLayout(root: legacy).localStateDirectory.appendingPathComponent(model.device.id)
+        access.connect(.codex, copying: .toml, rotating: true, confirmedDirectory: prior)
+        check(!access.enabled && !access.running && server.events.last! == nil && access.notice.contains("已切换"), "stale library prompt rejected")
+        access.setEnabled(true)
         check(access.running && server.events.last!?.path == LibraryLayout(root: fresh).localStateDirectory.appendingPathComponent(model.device.id).path, "switch to new directory")
         access.setDirectory(nil)
         let restored = MemoryAccess(defaults: defaults, service: server, clipboard: clipboard)
         restored.setDirectory(home)
+        check(!restored.running && !restored.enabled, "no inherited service on another directory")
+        restored.setDirectory(LibraryLayout(root: fresh).localStateDirectory.appendingPathComponent(model.device.id))
         check(restored.running, "restore explicit opt-in")
         server.handshakes = [.workbuddy]
         for (name, width, dark, client) in [("quick", 820, false, AgentKind.workbuddy), ("compact", 470, false, .workbuddy), ("light", 740, false, .workbuddy), ("merge", 420, true, .workbuddy), ("dark", 740, true, .codex), ("narrow", 430, false, .doubao), ("work", 740, true, .doubaoWork), ("off", 740, false, .workbuddy)] {

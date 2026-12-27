@@ -63,20 +63,21 @@ struct MemoryPanel: View {
     private var status: String {
         if access.directory == nil { return "等待本机资料库和索引就绪" }
         if access.running { return "运行中 · " + access.endpoint }
-        return access.enabled ? "启动失败" : "已关闭 · 开启后随 WeContext 自动启动"
+        return access.enabled ? "启动失败" : "已关闭 · 仅为当前库启用"
     }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Image(systemName: "point.3.connected.trianglepath.dotted").font(.title).foregroundStyle(WS.blue)
+                Image(systemName: "point.3.connected.trianglepath.dotted").font(.title).foregroundStyle(WS.blue).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("WeContext · AI 记忆互通").font(.system(size: 20, weight: .semibold)).minimumScaleFactor(0.8).lineLimit(1)
-                    Text(status).font(.callout).foregroundStyle(WS.muted)
+                    Text("AI 记忆互通").font(.system(size: 20, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                    Text(status).font(.callout).foregroundStyle(WS.muted).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 Toggle("本机 MCP", isOn: Binding(get: { access.enabled }, set: access.setEnabled))
                     .toggleStyle(.switch).disabled(access.directory == nil && !access.enabled)
+                    .help("关闭当前库的服务会保留客户端授权，重新开启后授权恢复生效")
             }.padding(20)
             Divider()
             GeometryReader { viewport in
@@ -85,17 +86,30 @@ struct MemoryPanel: View {
                     VStack(alignment: .leading, spacing: 16) {
                         if !access.failure.isEmpty {
                             HStack {
-                                Label(access.failure, systemImage: "exclamationmark.triangle")
-                                Button("重试") { access.start() }
+                                Label(access.failure, systemImage: "exclamationmark.triangle").foregroundStyle(WS.attention)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Button("重试") { access.start() }.fixedSize()
                             }
                         }
-                        Label {
-                            Text("授权后可查整个当前库在本机可见的历史，包括已同步设备。仅遮盖可识别的密钥和认证凭据，正文中的电话、邮箱和路径会保留。切库后授权随新库生效。客户端可能把摘要和原文发给云端模型。")
-                                .fixedSize(horizontal: false, vertical: true)
-                        } icon: { Image(systemName: "lock.shield").foregroundStyle(WS.blue) }
-                        .foregroundStyle(WS.muted).lineSpacing(3)
-                        HStack(alignment: .top, spacing: compact ? 10 : 20) {
-                            clients(compact).frame(width: compact ? 136 : 224)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("已授权的客户端可查当前库的全部可见历史。新库需单独启用。", systemImage: "lock.shield")
+                                .fontWeight(.medium)
+                            Text("包括其他设备已同步的记录。仅遮盖可识别的密钥和凭据，电话、邮箱和路径会保留。客户端可能将摘要和原文发给云端模型。")
+                                .foregroundStyle(WS.muted)
+                        }.lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                        Divider()
+                        let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+                                             : AnyLayout(HStackLayout(alignment: .top, spacing: 20))
+                        layout {
+                            if compact {
+                                Picker("客户端", selection: Binding(get: { selected }, set: selectClient)) {
+                                    ForEach(clients, id: \.self) { client in
+                                        Text(client.displayName + " · " + connection(client)).tag(client)
+                                    }
+                                }.controlSize(.large)
+                            } else {
+                                clientList.frame(width: 202)
+                            }
                             instructions(compact).frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }.padding(compact ? 12 : 20).frame(maxWidth: .infinity, alignment: .leading)
@@ -123,7 +137,7 @@ struct MemoryPanel: View {
         }
         .alert(item: $pending) { action in
             let title = Text(selected.displayName + " · " + action.rawValue + "？")
-            let startup = access.enabled ? "" : "将开启本机服务和自动启动，恢复已有授权。"
+            let startup = access.enabled ? "" : "将为当前库启用服务并恢复已有客户端授权。"
             let copy = "复制" + firstField.rawValue
             switch action {
             case .recall(let operation):
@@ -133,7 +147,7 @@ struct MemoryPanel: View {
                 let detail: String
                 switch operation {
                 case .setup:
-                    detail = startup + "可查整个当前库，切库后仍有效，原文可能发送到云端。口令明文保存在所选客户端配置中。\n" + config + "\n全局技能\n" + skill
+                    detail = startup + "可查整个当前库，新库需另行启用。原文可能发送到云端。口令明文保存在所选客户端配置中。\n" + config + "\n全局技能\n" + skill
                 case .skill:
                     detail = "全局技能不含口令，不改变授权。已有授权可查当前库，内容可能发送到云端。\n" + skill
                 case .removeSkill: detail = "影响使用此目录的所有客户端，保留授权。\n" + skill
@@ -144,11 +158,11 @@ struct MemoryPanel: View {
                     access.recall(selected, action: operation, confirmedDirectory: confirmedDirectory)
                 }, secondaryButton: .cancel(Text("取消")))
             case .grant:
-                return Alert(title: title, message: Text(startup + "持有口令即可查询整个当前库，切库后同样有效。仅粘贴到受信任的客户端。"),
-                             primaryButton: .default(Text("授权并" + copy)) { access.connect(selected, copying: firstField, rotating: false) }, secondaryButton: .cancel(Text("取消")))
+                return Alert(title: title, message: Text(startup + "持有口令即可查询整个当前库，新库需另行启用。仅粘贴到受信任的客户端。"),
+                             primaryButton: .default(Text("授权并" + copy)) { access.connect(selected, copying: firstField, rotating: false, confirmedDirectory: confirmedDirectory) }, secondaryButton: .cancel(Text("取消")))
             case .rotate:
                 return Alert(title: title, message: Text(startup + "旧口令立即失效，需重新配置此客户端。"),
-                             primaryButton: .destructive(Text("重置并" + copy)) { access.connect(selected, copying: firstField, rotating: true) }, secondaryButton: .cancel(Text("取消")))
+                             primaryButton: .destructive(Text("重置并" + copy)) { access.connect(selected, copying: firstField, rotating: true, confirmedDirectory: confirmedDirectory) }, secondaryButton: .cancel(Text("取消")))
             case .revoke:
                 return Alert(title: title, message: Text("此客户端将无法继续查询。请同时移除客户端内保存的配置。"),
                              primaryButton: .destructive(Text("撤销授权")) { access.revoke(selected) }, secondaryButton: .cancel(Text("取消")))
@@ -156,26 +170,39 @@ struct MemoryPanel: View {
         }
     }
 
-    private func clients(_ compact: Bool) -> some View {
+    private let clients: [AgentKind] = [.workbuddy, .codex, .doubao, .doubaoWork]
+
+    private func selectClient(_ client: AgentKind) {
+        selected = client
+        expanded = false
+        manual = access.canCopy(client)
+    }
+
+    private func connection(_ client: AgentKind) -> String {
+        if access.connected.contains(client) { return "本次已握手" }
+        return access.authorized.contains(client) ? "已授权" : "未授权"
+    }
+
+    private var clientList: some View {
         VStack(spacing: 4) {
-            ForEach([AgentKind.workbuddy, .codex, .doubao, .doubaoWork], id: \.self) { client in
+            ForEach(clients, id: \.self) { client in
                 let active = client == selected
                 let handshake = access.connected.contains(client)
-                Button { selected = client; expanded = false; manual = false } label: {
-                    HStack(spacing: compact ? 5 : 10) {
-                        AgentIcon(agent: client, size: compact ? 18 : 24)
+                Button { selectClient(client) } label: {
+                    HStack(spacing: 10) {
+                        AgentIcon(agent: client, size: 24)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(client.displayName).font(.system(size: compact ? 12 : 14, weight: .medium)).fixedSize(horizontal: false, vertical: true)
-                            Text(handshake ? "本次已握手" : access.authorized.contains(client) ? "已授权" : "未授权")
+                            Text(client.displayName).font(.system(size: 14, weight: .medium)).fixedSize(horizontal: false, vertical: true)
+                            Text(connection(client))
                                 .font(.callout).foregroundStyle(handshake ? WS.blue : WS.muted)
                         }
                         Spacer(minLength: 0)
-                        if active && !compact { Image(systemName: "chevron.right").foregroundStyle(WS.blue) }
-                    }.padding(compact ? 6 : 12).background(active ? WS.selection : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                        if active { Image(systemName: "chevron.right").foregroundStyle(WS.blue).accessibilityHidden(true) }
+                    }.padding(12).background(active ? WS.selection : Color.clear, in: RoundedRectangle(cornerRadius: 8))
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
             }
-        }.padding(6).background(WS.surface, in: RoundedRectangle(cornerRadius: 12))
+        }
     }
 
     private func controls<Content: View>(_ compact: Bool, @ViewBuilder content: () -> Content) -> some View {
@@ -185,13 +212,25 @@ struct MemoryPanel: View {
 
     private func instructions(_ compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text(selected.displayName).font(.system(size: 17, weight: .semibold))
+            if !compact { Text(selected.displayName).font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader) }
             if target.local {
                 if !access.authorized.contains(selected) {
                     Button("授权并配置 MCP 和技能…") { confirm(.setup) }
-                        .buttonStyle(.borderedProminent).tint(WS.action)
+                        .buttonStyle(.borderedProminent).controlSize(.large).tint(WS.action)
                         .disabled(access.directory == nil || !access.failure.isEmpty)
+                    Text("确认后将开启本机服务并写入客户端配置。口令会以明文保存在本机。")
+                        .foregroundStyle(WS.muted).fixedSize(horizontal: false, vertical: true)
+                } else if access.canCopy(selected) {
+                    Text("可在下方「手动配置与移除」中复制配置。请勿把口令粘贴到对话中。")
+                        .foregroundStyle(WS.muted).fixedSize(horizontal: false, vertical: true)
+                } else if !access.running {
+                    Text("授权已保留。开启本机 MCP 后，已有授权将恢复生效。")
+                        .foregroundStyle(WS.attention).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(access.connected.contains(selected) ? "本次启动后，该口令曾连接成功。不代表客户端当前在线。" : "请在客户端刷新工具列表，等待首次连接。")
+                        .foregroundStyle(WS.muted).fixedSize(horizontal: false, vertical: true)
                 }
+                Divider()
                 controls(compact) {
                     Button("仅安装主动召回技能…") { confirm(.skill) }
                     Button("检查技能") { access.checkRecall(selected) }
@@ -201,11 +240,9 @@ struct MemoryPanel: View {
             } else {
                 manualControls(compact)
             }
-            controls(compact) {
-                Button("导出技能包…") { access.exportRecall() }
-                Button("复制召回指令") { access.copyRecall() }
-            }
-            Text("支持上传时导入 ZIP，或将指令粘贴到客户端。仅在需要历史时查询。")
+            if target.local {
+                DisclosureGroup("导出技能包或复制召回指令") { exportControls(compact) }
+            } else { exportControls(compact) }
             Text("试问「帮我查上次在其他 AI 确认的项目口径，附原话出处」")
                 .foregroundStyle(WS.muted)
             if target.local {
@@ -217,9 +254,20 @@ struct MemoryPanel: View {
                             Button("卸载技能…") { confirm(.removeSkill) }
                         }
                     }
-                }
+                }.onAppear { if access.canCopy(selected) { manual = true } }
+                    .onChange(of: access.canCopy(selected)) { if $0 { manual = true } }
             }
         }.fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func exportControls(_ compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            controls(compact) {
+                Button("导出技能包…") { access.exportRecall() }
+                Button("复制召回指令") { access.copyRecall() }
+            }
+            Text("支持上传时导入 ZIP，或将指令粘贴到客户端。仅在需要历史时查询。")
+        }.padding(.vertical, 4)
     }
 
     private func manualControls(_ compact: Bool) -> some View {
@@ -228,10 +276,10 @@ struct MemoryPanel: View {
                 Text("手动接入")
                 if !compact { Spacer() }
                 if access.authorized.contains(selected) {
-                    Button("重置口令…") { pending = .rotate }.disabled(access.directory == nil || !access.failure.isEmpty)
+                    Button("重置口令…") { confirmedDirectory = access.directory; pending = .rotate }.disabled(access.directory == nil || !access.failure.isEmpty)
                     Button("撤销…") { pending = .revoke }
                 } else {
-                    Button("授权接入…") { pending = .grant }.buttonStyle(.borderedProminent)
+                    Button("授权接入…") { confirmedDirectory = access.directory; pending = .grant }.buttonStyle(.borderedProminent)
                         .tint(WS.action).disabled(access.directory == nil || !access.failure.isEmpty)
                 }
             }
