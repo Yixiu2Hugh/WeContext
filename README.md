@@ -8,6 +8,10 @@
 
 WeContext 把这台 Mac 上 **WorkBuddy、Codex、豆包和豆包工作** 的可用对话归到一个资料库。你可以自己搜原文，也可以接入本地连接器，让一个 AI 查阅另一个 AI 参与过的讨论。
 
+[![WeContext 产品短片，点击播放](https://help.wshoto.com/resource/761b7394f40148d9978ce5c7a05f3bff/dc0d095a.jpg)](https://help.wshoto.com/resource/2f8f537e8d5a4952a4bb52b883a6e39d/02f684f2.html#video)
+
+[▶ 观看产品短片（80 秒）](https://help.wshoto.com/resource/2f8f537e8d5a4952a4bb52b883a6e39d/02f684f2.html#video) · [直接打开 MP4](https://help.wshoto.com/resource/b7986874c8fd4fe7a92a1cb6d39b1aef/47274db9.mp4)
+
 ## 昨天在 Codex 定方案，今天交给 WorkBuddy 写验收用例
 
 假设你在 Codex 里讨论过客户列表导出。第二天要写验收用例，你只记得讨论过筛选条件，却忘了最后怎么定的。
